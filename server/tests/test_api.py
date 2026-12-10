@@ -1090,3 +1090,34 @@ def test_parent_lock_new_app_versions_get_no_server_unlock(client):
     _heartbeat(client, dev, auth, _next_day(day), True, PARENT_REASON,
                appVersion="1.0.12", platform="android", deviceOwner=False)
     assert len(_unlock_rows(dev)) == 1
+
+
+def test_deleted_device_trash_and_restore(client):
+    """10.12.2026: gelöschtes Gerät läuft weiter -> Admin zeigt es, Wiederherstellen verbindet es sofort wieder."""
+    _admin_login(client)
+    client.post("/admin/pairing", data={"device_name": "Laptop K"}, follow_redirects=False)
+    import app.db as dbmod
+    import app.trash as trashmod
+    code = dbmod.query("SELECT code FROM pairing_codes")[0]["code"]
+    dev = client.post("/devices/register", json={"pairingCode": code, "deviceName": "Laptop K"}).json()
+    device_id, auth = dev["deviceId"], {"Authorization": f"Bearer {dev['token']}"}
+    r = client.post(f"/devices/{device_id}/config-draft", json={"windows": [], "dailyBudgetMinutes": 120}, headers=auth)
+    v_before = r.json()["configVersion"]
+    assert client.get(f"/devices/{device_id}/commands", headers=auth).status_code == 200
+
+    client.post(f"/admin/devices/{device_id}/delete", follow_redirects=False)
+    assert dbmod.query_one("SELECT 1 FROM devices WHERE id=?", (device_id,)) is None
+    trashmod._last_write.clear()
+    assert client.get(f"/devices/{device_id}/commands", headers=auth).status_code == 401
+    k = dbmod.query_one("SELECT knock_count FROM deleted_devices WHERE id=?", (device_id,))
+    assert k["knock_count"] == 1
+    page = client.get("/admin").text
+    assert "ist gelöscht, läuft aber weiter" in page and "Papierkorb" in page
+
+    r = client.post(f"/admin/deleted/{device_id}/restore", follow_redirects=False)
+    assert r.status_code == 303
+    assert client.get(f"/devices/{device_id}/commands", headers=auth).status_code == 200
+    v_after = dbmod.query_one("SELECT config_version FROM device_config WHERE device_id=?", (device_id,))["config_version"]
+    assert v_after > v_before
+    assert dbmod.query_one("SELECT 1 FROM deleted_devices WHERE id=?", (device_id,)) is None
+    assert "läuft aber weiter" not in client.get("/admin").text

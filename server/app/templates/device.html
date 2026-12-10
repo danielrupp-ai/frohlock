@@ -480,7 +480,7 @@
     {% endfor %}
   </table>
   <form method="post" action="/admin/devices/{{ dev['id'] }}/delete" style="margin-top:14px"
-        onsubmit="return confirm('Gerät aus der Brücke löschen? (Deinstalliert die App NICHT)');">
+        onsubmit="return confirm('Wirklich entfernen?\n\nFrohLock läuft auf dem Gerät WEITER – mit der alten Einstellung. Du kannst es danach NICHT mehr sperren, und die Zeit zählt nicht mehr ins gemeinsame Tageskonto.\n\nNur entfernen, wenn FrohLock dort schon deinstalliert ist oder das Gerät weg ist. (Es kommt in den Papierkorb und lässt sich wiederherstellen.)');">
     <button class="danger" type="submit">Gerät aus Brücke entfernen</button>
   </form>
 </div>

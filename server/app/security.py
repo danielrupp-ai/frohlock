@@ -51,8 +51,11 @@ def authed_device(request: Request) -> str:
     if not auth.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Kein Token")
     token = auth[7:].strip()
-    row = db.query_one("SELECT id FROM devices WHERE token_hash = ?", (hash_token(token),))
+    th = hash_token(token)
+    row = db.query_one("SELECT id FROM devices WHERE token_hash = ?", (th,))
     if not row:
+        from . import trash
+        trash.note_knock(th)  # gelöschtes Gerät, das weiterläuft? -> im Admin anzeigen
         raise HTTPException(status_code=401, detail="Ungültiges Token")
     return row["id"]
 

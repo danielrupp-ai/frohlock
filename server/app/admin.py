@@ -10,7 +10,7 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from . import android, configbuilder, db, shared
+from . import android, configbuilder, db, shared, trash
 from .config import settings
 from .security import pin_hash, verify_password
 from .signing import sign_command
@@ -238,7 +238,7 @@ def dashboard(request: Request):
     exempt_by_dev = {d["id"]: exempt_today(d, nb.strftime("%Y-%m-%d")) for d in devices}
     return templates.TemplateResponse("dashboard.html", {
         "request": request, "devices": devices, "codes": codes, "now": now, "shared_by_dev": shared_by_dev,
-        "exempt_by_dev": exempt_by_dev,
+        "exempt_by_dev": exempt_by_dev, "knocking": trash.knocking(now), "deleted": trash.all_deleted(),
         "penalties": penalties, "timeout_minutes": TIMEOUT_MINUTES, "lock_states": lock_states,
         "flash": request.query_params.get("ok", ""),
     })
@@ -545,10 +545,31 @@ def delete_device(request: Request, device_id: str):
     if not _is_admin(request):
         return RedirectResponse("/login", status_code=303)
     with db.tx() as c:
+        trash.put(c, device_id)  # Papierkorb: lässt sich wiederherstellen
         c.execute("DELETE FROM commands WHERE device_id=?", (device_id,))
         c.execute("DELETE FROM device_config WHERE device_id=?", (device_id,))
         c.execute("DELETE FROM devices WHERE id=?", (device_id,))
-    db.audit(request.session["admin_user"], "device-delete", device_id, "")
+    db.audit(request.session["admin_user"], "device-delete", device_id, "in den Papierkorb")
+    return RedirectResponse("/admin", status_code=303)
+
+
+@router.post("/admin/deleted/{device_id}/restore")
+def restore_device(request: Request, device_id: str):
+    if not _is_admin(request):
+        return RedirectResponse("/login", status_code=303)
+    dev = trash.restore(device_id)
+    if dev is None:
+        return RedirectResponse("/admin", status_code=303)
+    db.audit(request.session["admin_user"], "device-restore", device_id, dev.get("name") or "")
+    return RedirectResponse(f"/admin/devices/{device_id}", status_code=303)
+
+
+@router.post("/admin/deleted/{device_id}/forget")
+def forget_device(request: Request, device_id: str):
+    if not _is_admin(request):
+        return RedirectResponse("/login", status_code=303)
+    trash.forget(device_id)
+    db.audit(request.session["admin_user"], "device-forget", device_id, "")
     return RedirectResponse("/admin", status_code=303)
 
 

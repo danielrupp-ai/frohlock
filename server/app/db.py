@@ -88,6 +88,21 @@ CREATE TABLE IF NOT EXISTS usage_daily (
     minutes INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (device_id, day)
 );
+
+-- Papierkorb (10.12.2026): gelöschte Geräte bleiben hier, damit man sie wiederherstellen kann.
+-- Ein gelöschtes Gerät läuft am Kind-Gerät weiter (mit alter Einstellung, ohne Fernsteuerung) –
+-- klopft es weiter an, zeigt der Admin das an (knock_*).
+CREATE TABLE IF NOT EXISTS deleted_devices (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    deleted_at INTEGER NOT NULL,
+    device_json TEXT NOT NULL,
+    config_json TEXT,
+    config_version INTEGER DEFAULT 0,
+    knock_last INTEGER DEFAULT 0,
+    knock_count INTEGER DEFAULT 0
+);
 """
 
 # Leichte Migrationen für bestehende DBs.

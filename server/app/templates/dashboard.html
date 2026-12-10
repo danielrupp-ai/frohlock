@@ -2,6 +2,20 @@
 {% block content %}
 {% from "_penalty.html" import penalty_box, flash_box with context %}
 {{ flash_box(flash) }}
+{% for k in knocking %}
+<div class="card" style="border:2px solid #ff8a80">
+  <h2>⚠ „{{ k["name"] }}" ist gelöscht, läuft aber weiter</h2>
+  <p style="margin:0 0 10px">Das Gerät wurde vor {{ ((now - k["deleted_at"]) // 86400) }} Tag(en) im Admin gelöscht
+    und meldet sich trotzdem noch (zuletzt vor {{ ((now - k["knock_last"]) // 60) }} min).
+    FrohLock läuft dort mit der alten Einstellung weiter – <b>du kannst es nicht sperren, und die Zeit zählt nicht
+    ins gemeinsame Tageskonto</b>.</p>
+  <p class="muted" style="margin:0 0 10px">„Wiederherstellen" verbindet das Gerät sofort wieder (am Gerät ist nichts zu tun).
+    Soll es wirklich weg, FrohLock zuerst am Gerät deinstallieren.</p>
+  <form class="inline" method="post" action="/admin/deleted/{{ k['id'] }}/restore">
+    <button type="submit">Wiederherstellen</button>
+  </form>
+</div>
+{% endfor %}
 <div class="card">
   <h1>Geräte</h1>
   {% if devices %}
@@ -74,4 +88,24 @@
   </table>
   {% endif %}
 </div>
+{% if deleted %}
+<div class="card">
+  <h2>🗑 Papierkorb</h2>
+  <p class="muted" style="margin:0 0 10px">Gelöschte Geräte. Wiederherstellen verbindet sie sofort wieder, falls FrohLock dort noch läuft.</p>
+  <table>
+    {% for k in deleted %}
+    <tr>
+      <td>{{ k["name"] }}</td>
+      <td class="muted">gelöscht vor {{ ((now - k["deleted_at"]) // 86400) }} Tag(en)
+        {% if k["knock_last"] %} · meldete sich zuletzt vor {{ ((now - k["knock_last"]) // 60) }} min{% else %} · meldet sich nicht mehr{% endif %}</td>
+      <td>
+        <form class="inline" method="post" action="/admin/deleted/{{ k['id'] }}/restore"><button class="secondary" type="submit">Wiederherstellen</button></form>
+        <form class="inline" method="post" action="/admin/deleted/{{ k['id'] }}/forget"
+              onsubmit="return confirm('Endgültig vergessen? Danach lässt sich das Gerät nur noch neu koppeln.');"><button class="danger" type="submit">Endgültig vergessen</button></form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
 {% endblock %}
