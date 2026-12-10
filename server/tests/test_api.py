@@ -1121,3 +1121,31 @@ def test_deleted_device_trash_and_restore(client):
     assert v_after > v_before
     assert dbmod.query_one("SELECT 1 FROM deleted_devices WHERE id=?", (device_id,)) is None
     assert "läuft aber weiter" not in client.get("/admin").text
+
+
+def test_shared_timeline_shows_device(client):
+    """10.12.2026: Zeitleiste beim gemeinsamen Konto nennt das Gerät je Abschnitt und zählt alle Geräte zusammen."""
+    import app.db as dbmod
+    from app import shared
+    _admin_login(client)
+    ids = []
+    for name in ("Laptop K", "K handy"):
+        client.post("/admin/pairing", data={"device_name": name}, follow_redirects=False)
+        code = dbmod.query("SELECT code FROM pairing_codes WHERE used_device_id IS NULL")[0]["code"]
+        d = client.post("/devices/register", json={"pairingCode": code, "deviceName": name}).json()
+        client.post(f"/devices/{d['deviceId']}/config-draft", json={"windows": [], "dailyBudgetMinutes": 120},
+                    headers={"Authorization": f"Bearer {d['token']}"})
+        ids.append(d["deviceId"])
+    for did in ids:
+        shared.assign(did, "K")
+    from app.admin import _berlin_now
+    day = _berlin_now().strftime("%Y-%m-%d")
+    with dbmod.tx() as c:
+        c.execute("INSERT INTO usage_daily(device_id, day, minutes, segments_json) VALUES (?,?,?,?)",
+                  (ids[1], day, 74, '[{"start":"16:13","end":"17:30","startMinute":973,"endMinute":1050,"minutes":74}]'))
+        c.execute("INSERT INTO usage_daily(device_id, day, minutes, segments_json) VALUES (?,?,?,?)",
+                  (ids[0], day, 20, '[{"start":"18:00","end":"18:20","startMinute":1080,"endMinute":1100,"minutes":20}]'))
+    page = client.get(f"/admin/devices/{ids[0]}").text
+    assert "alle Geräte zusammen" in page
+    assert "K handy · 🕐 16:13 – 17:30" in page and "Laptop K · 🕐 18:00 – 18:20" in page
+    assert "1 Std 34 Min" in page  # 74 + 20

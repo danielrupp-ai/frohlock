@@ -151,7 +151,9 @@ def _timeline(segments: list, minutes: int, budget: int, now_minute: int | None)
             continue
         segs.append({"start": seg.get("start", _hhmm(start)), "end": seg.get("end", _hhmm(end)),
                      "start_min": start, "end_min": max(end, start + 1),
-                     "minutes": max(1, int(seg.get("minutes", 0) or 0))})
+                     "minutes": max(1, int(seg.get("minutes", 0) or 0)),
+                     # Gemeinsames Tageskonto: auf welchem Gerät (Farbe je Gerät statt je Abschnitt).
+                     "who": seg.get("who", ""), "dev_idx": seg.get("dev_idx")})
     segs.sort(key=lambda x: x["start_min"])
 
     ref = now_minute if now_minute is not None else (segs[-1]["end_min"] if segs else 12 * 60)
@@ -165,7 +167,8 @@ def _timeline(segments: list, minutes: int, budget: int, now_minute: int | None)
         return round((m - axis_start) * 100 / span, 2)
 
     for i, x in enumerate(segs):
-        x["color"] = _BLOCK_COLORS[i % len(_BLOCK_COLORS)]
+        idx = x["dev_idx"] if x["dev_idx"] is not None else i
+        x["color"] = _BLOCK_COLORS[idx % len(_BLOCK_COLORS)]
         x["left"] = pct(x["start_min"])
         x["width"] = max(0.6, pct(x["end_min"]) - pct(x["start_min"]))
         x["label"] = _fmt_minutes(x["minutes"])
@@ -309,8 +312,50 @@ def device_detail(request: Request, device_id: str):
     sel_budget = (sel_row["budget"] if sel_row is not None and sel_row["budget"]
                   else _effective_budget(draft, sel_date.weekday()))
     is_today = sel_key == today_key
-    timeline = _timeline(sel_segments, sel_row["minutes"] if sel_row is not None else 0, sel_budget,
+    sel_minutes = sel_row["minutes"] if sel_row is not None else 0
+    # Gemeinsames Tageskonto (10.12.2026, Daniel: „hier sollte auch stehen, bei welchem Gerät er die Zeit
+    # gesammelt hat"): Zeitleiste + 14-Tage-Balken zeigen ALLE Geräte des Kindes, jeder Abschnitt mit Gerät.
+    tl_child = shared.child_of(device_id)
+    tl_child_cfg = shared.get_child(tl_child) if tl_child else None
+    tl_devices = []
+    if tl_child_cfg:
+        sel_segments, sel_minutes = [], 0
+        members = shared.members(tl_child)
+        for i, m in enumerate(members):
+            plat = (m["platform"] or "windows")
+            icon = "📱" if plat == "android" else ("🍎" if plat == "ios" else "💻")
+            r = db.query_one("SELECT * FROM usage_daily WHERE device_id=? AND day=?", (m["id"], sel_key))
+            mins = int(r["minutes"] or 0) if r is not None else 0
+            segs = []
+            if r is not None and r["segments_json"]:
+                try:
+                    segs = json.loads(r["segments_json"]) or []
+                except ValueError:
+                    segs = []
+            for seg in segs:
+                if isinstance(seg, dict):
+                    sel_segments.append({**seg, "who": f"{icon} {m['name']}", "dev_idx": i})
+            sel_minutes += mins
+            tl_devices.append({"name": m["name"], "icon": icon, "minutes": mins, "label": _fmt_minutes(mins),
+                               "color": _BLOCK_COLORS[i % len(_BLOCK_COLORS)], "this": m["id"] == device_id})
+        sel_budget = shared.effective_budget(tl_child_cfg, sel_date.weekday())
+        # 14-Tage-Balken: Summe aller Geräte des Kindes, Aufteilung im Tooltip.
+        for u in usage_week:
+            parts = []
+            total = 0
+            for m in members:
+                r = db.query_one("SELECT minutes FROM usage_daily WHERE device_id=? AND day=?", (m["id"], u["key"]))
+                mm = int(r["minutes"] or 0) if r is not None else 0
+                total += mm
+                parts.append(f"{m['name']} {mm}")
+            u["minutes"] = total
+            u["budget"] = shared.effective_budget(tl_child_cfg, datetime.date.fromisoformat(u["key"]).weekday())
+            u["detail"] = " · ".join(parts)
+        max_min = max([u["minutes"] for u in usage_week] + [u["budget"] for u in usage_week] + [1])
+    timeline = _timeline(sel_segments, sel_minutes, sel_budget,
                          now_berlin.hour * 60 + now_berlin.minute if is_today else None)
+    timeline["child"] = tl_child if tl_child_cfg else ""
+    timeline["devices"] = tl_devices
     timeline["title"] = ("Heute" if is_today else
                          ("Gestern" if sel_date == today - datetime.timedelta(days=1) else _WEEKDAYS[sel_date.weekday()])) \
         + f", {sel_date:%d.%m.%Y}"

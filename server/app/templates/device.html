@@ -297,15 +297,22 @@
   {% set t = timeline %}
   <div class="fl-tl">
     <div class="fl-tl-day">{{ t.title }}</div>
-    <div class="fl-tl-title">{% if t.over %}So lange war {{ dev["name"].replace("Laptop ", "")|capitalize }} am Laptop:{% else %}Bildschirmzeit{% if t.is_today %} heute{% endif %}:{% endif %}</div>
+    <div class="fl-tl-title">{% if t.child %}{% if t.over %}So lange war {{ t.child }} am Bildschirm (alle Geräte zusammen):{% else %}Bildschirmzeit von {{ t.child }}{% if t.is_today %} heute{% endif %} – alle Geräte zusammen:{% endif %}{% elif t.over %}So lange war {{ dev["name"].replace("Laptop ", "")|capitalize }} am Laptop:{% else %}Bildschirmzeit{% if t.is_today %} heute{% endif %}:{% endif %}</div>
     <div class="fl-tl-head">
       <span class="fl-tl-total">{{ t.total }}</span>
       {% if t.budget_label %}<span class="fl-tl-sub">von {{ t.budget_label }} {% if t.is_today %}für heute{% else %}an diesem Tag{% endif %}</span>{% endif %}
     </div>
+    {% if t.devices %}
+    <div class="fl-tl-devs">
+      {% for d in t.devices %}
+      <span class="fl-tl-chip"><i style="background:{{ d.color }}"></i>{{ d.icon }} {{ d.name }}{% if d.this %} <span class="muted">(dieses Gerät)</span>{% endif %} <b style="color:{{ d.color }}">· {{ d.label }}</b></span>
+      {% endfor %}
+    </div>
+    {% endif %}
     <div class="fl-tl-track">
       {% for x in t.segments %}
-      <div class="fl-tl-block" title="{{ x.start }} – {{ x.end }} · {{ x.label }}"
-           style="left:{{ x.left }}%;width:{{ x.width }}%;background:linear-gradient({{ x.color }}, {{ x.color }}cc)"></div>
+      <div class="fl-tl-block" title="{% if x.who %}{{ x.who }}: {% endif %}{{ x.start }} – {{ x.end }} · {{ x.label }}"
+           style="left:{{ x.left }}%;width:{{ x.width }}%;background:linear-gradient({{ x.color }}, {{ x.color }}cc){% if t.devices|length > 1 and x.dev_idx is not none %};top:{{ 3 + x.dev_idx * (28 // t.devices|length) }}px;bottom:auto;height:{{ (28 // t.devices|length) - 2 }}px{% endif %}"></div>
       {% endfor %}
       {% if t.now_left is not none %}<div class="fl-tl-now" style="left:{{ t.now_left }}%"><span>jetzt</span></div>{% endif %}
     </div>
@@ -314,7 +321,7 @@
     </div>
     <div class="fl-tl-chips">
       {% for x in t.segments %}
-      <span class="fl-tl-chip"><i style="background:{{ x.color }}"></i>🕐 {{ x.start }} – {{ x.end }} <b style="color:{{ x.color }}">· {{ x.label }}</b></span>
+      <span class="fl-tl-chip"><i style="background:{{ x.color }}"></i>{% if x.who %}{{ x.who }} · {% endif %}🕐 {{ x.start }} – {{ x.end }} <b style="color:{{ x.color }}">· {{ x.label }}</b></span>
       {% endfor %}
       {% if t.earlier %}<span class="fl-tl-chip"><i style="background:#90A4AE"></i>⏳ ohne Uhrzeit (vor dem Update) <b style="color:#90A4AE">· {{ t.earlier }}</b></span>{% endif %}
     </div>
@@ -327,7 +334,7 @@
     {% for u in usage_week %}
     <a href="?day={{ u.key }}#zeit" style="flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;gap:4px;height:100%;justify-content:flex-end;text-decoration:none;color:inherit;border-radius:6px;{% if u.selected %}background:rgba(255,255,255,.08){% endif %}">
       <div class="muted" style="font-size:9px">{{ u.minutes }}</div>
-      <div title="{{ u.minutes }} min{% if u.budget %} von {{ u.budget }}{% endif %}" style="width:70%;border-radius:5px 5px 0 0;background:{% if u.budget and u.minutes >= u.budget %}#e57373{% else %}#3457b4{% endif %};{% if u.selected %}outline:2px solid #fff;{% endif %}height:{{ [3, (u.minutes * 90 // usage_max)] | max }}px"></div>
+      <div title="{{ u.minutes }} min{% if u.budget %} von {{ u.budget }}{% endif %}{% if u.detail %} ({{ u.detail }} min){% endif %}" style="width:70%;border-radius:5px 5px 0 0;background:{% if u.budget and u.minutes >= u.budget %}#e57373{% else %}#3457b4{% endif %};{% if u.selected %}outline:2px solid #fff;{% endif %}height:{{ [3, (u.minutes * 90 // usage_max)] | max }}px"></div>
       <div class="muted" style="font-size:10px;text-align:center;line-height:1.2;white-space:nowrap;overflow-wrap:normal">{{ u.day.split(" ")[0] }}<br>{{ u.day.split(" ")[1] }}</div>
     </a>
     {% endfor %}
@@ -352,6 +359,7 @@
   .fl-tl-chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:6px; }
   .fl-tl-chip { max-width:100%; background:rgba(0,0,0,.2); border-radius:12px; padding:6px 12px; font-size:14px; display:inline-flex; align-items:center; gap:6px; }
   .fl-tl-chip i { width:11px; height:11px; border-radius:50%; display:inline-block; }
+  .fl-tl-devs { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 10px; }
   .fl-tl-calc { color:#FFE082; font-size:14px; margin-top:10px; }
   @media (max-width:520px) { .fl-tl-axis span:nth-child(even) { display:none; } .fl-tl-total { font-size:26px; } }
 </style>
