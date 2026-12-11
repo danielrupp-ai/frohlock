@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Threading;
 
@@ -20,14 +21,16 @@ namespace FrohLock.Agent;
 public partial class LockWindow
 {
     private bool _exAllowed;
-    private bool _exInstalled;
-    private string _exName = "";
+    /// <summary>Anbietbare Programme (ab 0.33.0 mehrere, z. B. Evoluzzer + Roblox Studio).</summary>
+    private List<FrohLock.Core.Ipc.ExceptionProgramInfo> _programs = new();
+    private string _programsKey = "";
+    private string _launchingName = "";
     private bool _passThrough;
     private IntPtr _passHwnd;
     private int _launchPid;
     private DateTime _launchGraceUntilUtc = DateTime.MinValue;
     private bool _launching;
-    private readonly Dictionary<int, (Process proc, DateTime verifiedUtc)> _verified = new();
+    private readonly Dictionary<int, (Process proc, DateTime verifiedUtc, string name)> _verified = new();
     private readonly Dictionary<int, DateTime> _checkRequested = new();
     private DispatcherTimer? _fgTimer;
     private ScreenCover.WinEventDelegate? _winEventProc;   // Verweis halten, sonst räumt der GC den Rückruf weg
@@ -66,11 +69,19 @@ public partial class LockWindow
     /// Stand vom Dienst (jede Sekunde). <paramref name="verifiedPid"/> = Prozess, den der Dienst für den gemeldeten
     /// Vordergrund <paramref name="reportedPid"/> geprüft UND jetzt erlaubt hat (0 = nein).
     /// </summary>
-    public void SetException(bool allowed, string name, bool installed, int verifiedPid, int reportedPid)
+    public void SetException(bool allowed, List<FrohLock.Core.Ipc.ExceptionProgramInfo>? programs, string name, bool installed,
+        int verifiedPid, string verifiedName, int reportedPid)
     {
         _exAllowed = allowed;
-        _exInstalled = allowed && installed;
-        _exName = string.IsNullOrWhiteSpace(name) ? "das Spiel" : name.Trim();
+        // Älterer Dienst ohne Liste: ein Programm aus Name + installiert.
+        var list = (programs ?? new List<FrohLock.Core.Ipc.ExceptionProgramInfo>())
+            .Where(p => !string.IsNullOrWhiteSpace(p.Name)).Take(4).ToList();
+        if (allowed && list.Count == 0)
+        {
+            var n = string.IsNullOrWhiteSpace(name) ? "das Spiel" : name.Trim();
+            list.Add(new FrohLock.Core.Ipc.ExceptionProgramInfo { Name = n, Label = $"🎮 {n} spielen", Installed = installed });
+        }
+        _programs = allowed ? list : new List<FrohLock.Core.Ipc.ExceptionProgramInfo>();
 
         if (!allowed)
         {
@@ -79,7 +90,7 @@ public partial class LockWindow
         }
         else
         {
-            if (verifiedPid > 0) AddVerified(verifiedPid);
+            if (verifiedPid > 0) AddVerified(verifiedPid, verifiedName);
             // Der Dienst hat den gemeldeten Prozess geprüft und NICHT freigegeben -> Freigabe entziehen.
             if (reportedPid > 0 && verifiedPid != reportedPid && _verified.ContainsKey(reportedPid))
             {
@@ -90,41 +101,70 @@ public partial class LockWindow
         UpdatePlayPanel();
     }
 
+    private static string Label(FrohLock.Core.Ipc.ExceptionProgramInfo p)
+        => string.IsNullOrWhiteSpace(p.Label) ? $"🎮 {p.Name} spielen" : p.Label.Trim();
+
     private void UpdatePlayPanel()
     {
-        if (!_exAllowed)
+        if (!_exAllowed || _programs.Count == 0)
         {
             PlayPanel.Visibility = Visibility.Collapsed;
             return;
         }
         PlayPanel.Visibility = Visibility.Visible;
-        if (_exInstalled)
+
+        // Knöpfe nur neu bauen, wenn sich die Liste ändert (sonst flackert es jede Sekunde).
+        var installed = _programs.Where(p => p.Installed).ToList();
+        string key = string.Join("|", installed.Select(p => p.Name + "=" + Label(p)));
+        if (key != _programsKey)
         {
-            PlayButton.Visibility = Visibility.Visible;
-            PlayButtonText.Text = $"🎮 {_exName} spielen";
-            PlayButton.IsEnabled = !_launching;
-            PlayInfo.Text = _launching ? $"{_exName} startet … 🚀" : $"{_exName} darfst du jetzt trotzdem spielen. Alles andere macht Pause.";
+            _programsKey = key;
+            PlayButtons.Children.Clear();
+            foreach (var p in installed)
+            {
+                var b = new Button
+                {
+                    Template = (ControlTemplate)FindResource("PlayButtonTemplate"),
+                    Cursor = System.Windows.Input.Cursors.Hand,
+                    Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(0x3A, 0x26, 0x00)),
+                    FontSize = 26, FontWeight = FontWeights.Bold, Padding = new Thickness(34, 14, 34, 14),
+                    BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 4, 0, 4), Tag = p.Name,
+                    Content = new TextBlock { Text = Label(p) }
+                };
+                b.Click += PlayButton_Click;
+                PlayButtons.Children.Add(b);
+            }
         }
+        foreach (var b in PlayButtons.Children.OfType<Button>()) b.IsEnabled = !_launching;
+
+        var missing = _programs.Where(p => !p.Installed).Select(p => p.Name).ToList();
+        if (_launching)
+            PlayInfo.Text = $"{_launchingName} startet … 🚀";
+        else if (installed.Count > 0)
+            PlayInfo.Text = (installed.Count == 1
+                    ? $"{installed[0].Name} darfst du jetzt trotzdem benutzen."
+                    : $"{string.Join(" und ", installed.Select(p => p.Name))} darfst du jetzt trotzdem benutzen.")
+                + " Alles andere macht Pause."
+                + (missing.Count > 0 ? $" ({string.Join(", ", missing)} ist noch nicht installiert.)" : "");
         else
-        {
-            PlayButton.Visibility = Visibility.Collapsed;
-            PlayInfo.Text = $"{_exName} ist noch nicht installiert.";
-        }
+            PlayInfo.Text = $"{string.Join(" und ", missing)} ist noch nicht installiert.";
     }
 
-    private void AddVerified(int pid)
+    private void AddVerified(int pid, string? name)
     {
         if (pid <= 4 || pid == Environment.ProcessId) return;
+        name = (name ?? "").Trim();
         if (_verified.TryGetValue(pid, out var v))
         {
-            _verified[pid] = (v.proc, DateTime.UtcNow);
+            _verified[pid] = (v.proc, DateTime.UtcNow, name.Length > 0 ? name : v.name);
             return;
         }
         try
         {
             // Handle offen halten: solange er offen ist, vergibt Windows die Prozess-Kennung nicht neu.
             var p = Process.GetProcessById(pid);
-            _verified[pid] = (p, DateTime.UtcNow);
+            _verified[pid] = (p, DateTime.UtcNow, name);
         }
         catch { }
     }
@@ -295,7 +335,7 @@ public partial class LockWindow
             var reply = await _ipc.CheckProgramAsync(pid);
             await Dispatcher.InvokeAsync(() =>
             {
-                if (reply is { Success: true } && reply.ExceptionForegroundPid == pid && _exAllowed) AddVerified(pid);
+                if (reply is { Success: true } && reply.ExceptionForegroundPid == pid && _exAllowed) AddVerified(pid, reply.ExceptionForegroundName);
                 else DropVerified(pid);
                 CheckForeground();
             });
@@ -306,13 +346,16 @@ public partial class LockWindow
 
     private async void PlayButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!_exAllowed || !_exInstalled || _launching) return;
+        var name = (sender as Button)?.Tag as string ?? "";
+        var program = _programs.FirstOrDefault(p => p.Name == name);
+        if (!_exAllowed || program is null || !program.Installed || _launching) return;
         try
         {
-            // Läuft das geprüfte Programm schon (z. B. hinter die Sperre geraten)? Dann – nach erneuter Prüfung
+            // Läuft GENAU dieses geprüfte Programm schon (z. B. hinter die Sperre geraten)? Dann – nach erneuter Prüfung
             // durch den Dienst – nur nach vorn holen statt ein zweites Mal starten.
             foreach (var pid in KnownAlivePids())
             {
+                if (!_verified.TryGetValue(pid, out var known) || !string.Equals(known.name, name, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!await CheckAsync(pid) || !_verified.TryGetValue(pid, out var v)) continue;
                 v.proc.Refresh();
                 var h = v.proc.MainWindowHandle;
@@ -324,12 +367,13 @@ public partial class LockWindow
             }
 
             _launching = true;
+            _launchingName = name;
             UpdatePlayPanel();
-            var reply = await _ipc.LaunchProgramAsync(LocalAppDataDir);
+            var reply = await _ipc.LaunchProgramAsync(LocalAppDataDir, name);
             var path = reply?.ProgramPath ?? "";
             if (reply is not { Success: true } || path.Length == 0 || !File.Exists(path))
             {
-                PlayInfo.Text = $"{_exName} lässt sich gerade nicht starten. Frag Mama oder Papa. 💛";
+                PlayInfo.Text = $"{name} lässt sich gerade nicht starten. Frag Mama oder Papa. 💛";
                 return;
             }
             // Start im Konto des Kindes (der Sperrbildschirm läuft als das Kind) – ohne Startparameter.
@@ -338,12 +382,12 @@ public partial class LockWindow
                 UseShellExecute = false,
                 WorkingDirectory = Path.GetDirectoryName(path) ?? ""
             });
-            if (proc is null) { PlayInfo.Text = $"{_exName} ließ sich nicht starten."; return; }
+            if (proc is null) { PlayInfo.Text = $"{name} ließ sich nicht starten."; return; }
             _launchPid = proc.Id;
             _launchGraceUntilUtc = DateTime.UtcNow.AddSeconds(4);
             proc.Dispose();
 
-            // Dienst prüft den laufenden Prozess (Pfad, Prüfsumme, Startparameter) – erst dann darf er nach vorn.
+            // Dienst prüft den laufenden Prozess (Pfad, Prüfsumme bzw. Signatur, Startparameter) – erst dann darf er nach vorn.
             bool ok = false;
             for (int i = 0; i < 4 && !ok; i++)
             {
@@ -354,19 +398,19 @@ public partial class LockWindow
             {
                 _launchPid = 0;
                 _launchGraceUntilUtc = DateTime.MinValue;
-                PlayInfo.Text = $"{_exName} wurde nicht erkannt – darum bleibt alles gesperrt.";
+                PlayInfo.Text = $"{name} wurde nicht erkannt – darum bleibt alles gesperrt.";
                 ForceFront();
             }
         }
         catch
         {
-            PlayInfo.Text = $"{_exName} lässt sich gerade nicht starten.";
+            PlayInfo.Text = $"{name} lässt sich gerade nicht starten.";
         }
         finally
         {
             _launching = false;
             if (_exAllowed && PlayInfo.Text.Contains("startet")) UpdatePlayPanel();
-            else PlayButton.IsEnabled = true;
+            else foreach (var b in PlayButtons.Children.OfType<Button>()) b.IsEnabled = true;
         }
     }
 }

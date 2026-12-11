@@ -21,7 +21,13 @@ public enum ProgramVerdict
     /// <summary>Verdächtige Startparameter (z. B. anderes Spielpaket über --main-pack).</summary>
     ForbiddenArguments,
     /// <summary>Ausnahme unvollständig (keine/ungültige Programmdatei, nur ungültige Prüfsummen).</summary>
-    InvalidRule
+    InvalidRule,
+    /// <summary>„signiert“: keine/ungültige Signatur oder nicht prüfbar (ab 0.33.0).</summary>
+    SignatureInvalid,
+    /// <summary>„signiert“: gültig signiert, aber von jemand anderem.</summary>
+    SignerMismatch,
+    /// <summary>„signiert“: richtiger Hersteller, aber anderes Programm (z. B. umbenannter Roblox-Player).</summary>
+    VersionInfoMismatch
 }
 
 public sealed record ProgramCheck(ProgramVerdict Verdict, string Path, string Detail = "")
@@ -44,16 +50,26 @@ public sealed class ProgramVerifier
 
     private readonly object _gate = new();
     private readonly Dictionary<string, string> _hashCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SignedFileFacts> _signCache = new(StringComparer.Ordinal);
     private readonly Func<string, DateTime?>? _changeTimeUtc;
+    private readonly ISignedFileInspector? _inspector;
 
     /// <summary>Wie oft wirklich gehasht wurde (für Tests: Cache greift).</summary>
     public int HashComputations { get; private set; }
+
+    /// <summary>Wie oft die Signatur wirklich geprüft wurde (für Tests: Cache je Pfad + Dateizeit greift).</summary>
+    public int SignatureChecks { get; private set; }
 
     /// <param name="changeTimeUtc">
     /// Optional (Windows): NTFS-„ChangeTime“ der Datei – ändert sich auch beim Umbenennen/Verschieben.
     /// Damit fällt auf, wenn nach dem Start eines fremden Programms die echte Datei an seinen Pfad geschoben wird.
     /// </param>
-    public ProgramVerifier(Func<string, DateTime?>? changeTimeUtc = null) => _changeTimeUtc = changeTimeUtc;
+    /// <param name="inspector">Signaturprüfung (Windows: WinVerifyTrust). Fehlt sie, wird kein „signiert“-Eintrag je erkannt.</param>
+    public ProgramVerifier(Func<string, DateTime?>? changeTimeUtc = null, ISignedFileInspector? inspector = null)
+    {
+        _changeTimeUtc = changeTimeUtc;
+        _inspector = inspector;
+    }
 
     public static bool IsValidExeName(string? exe) => !string.IsNullOrWhiteSpace(exe) && ExeRe.IsMatch(exe.Trim());
 
@@ -95,8 +111,11 @@ public sealed class ProgramVerifier
         {
             if (rule is null || !IsValidExeName(rule.Exe)) return new(ProgramVerdict.InvalidRule, path, "keine gültige Programmdatei");
             if (!NameMatches(path, rule.Exe)) return new(ProgramVerdict.NameMismatch, path);
+            bool signed = SignedProgramPolicy.IsSignedRule(rule);
+            if (signed && !SignedProgramPolicy.RuleComplete(rule))
+                return new(ProgramVerdict.InvalidRule, path, "Signierer oder Originaldateiname fehlt");
             var (valid, anyGiven) = NormalizeHashes(rule.Sha256);
-            if (anyGiven && valid.Count == 0) return new(ProgramVerdict.InvalidRule, path, "nur ungültige Prüfsummen hinterlegt");
+            if (!signed && anyGiven && valid.Count == 0) return new(ProgramVerdict.InvalidRule, path, "nur ungültige Prüfsummen hinterlegt");
 
             var fi = new FileInfo(path);
             if (!fi.Exists) return new(ProgramVerdict.NotFound, path);
@@ -113,6 +132,8 @@ public sealed class ProgramVerifier
                     return new(ProgramVerdict.ChangedAfterStart, path,
                         $"Datei {latest:HH:mm:ss} verändert, Programm lief seit {start.ToUniversalTime():HH:mm:ss} (UTC)");
             }
+
+            if (signed) return VerifySigned(path, rule, fi.Length, written, created);
 
             if (valid.Count == 0) return new(ProgramVerdict.Ok, path, "ohne Prüfsumme (nur Dateiname)");
 
@@ -137,6 +158,43 @@ public sealed class ProgramVerifier
         {
             return new(ProgramVerdict.Unreadable, path, ex.GetType().Name);
         }
+    }
+
+    /// <summary>
+    /// Erkennung über die Signatur. Das Prüfergebnis (Signatur + Versionsinfos) wird je Pfad + Größe + Zeiten
+    /// (inkl. NTFS-ChangeTime, falls bekannt) zwischengespeichert; die Regel selbst wird jedes Mal neu angewandt.
+    /// </summary>
+    private ProgramCheck VerifySigned(string path, AppException rule, long length, DateTime written, DateTime created)
+    {
+        if (_inspector is null) return new(ProgramVerdict.SignatureInvalid, path, "Signaturprüfung nicht verfügbar");
+        DateTime? changed = null;
+        try { changed = _changeTimeUtc?.Invoke(path); } catch { changed = null; }
+        string key = $"{path.ToLowerInvariant()}|{length}|{written.Ticks}|{created.Ticks}|{changed?.Ticks ?? 0}";
+        SignedFileFacts? facts;
+        lock (_gate) _signCache.TryGetValue(key, out facts);
+        if (facts is null)
+        {
+            try { facts = _inspector.Inspect(path) ?? SignedFileFacts.Invalid("kein Ergebnis"); }
+            catch (Exception ex) { facts = SignedFileFacts.Invalid(ex.GetType().Name); }
+            // Nur feste Befunde merken (gültig, Windows-Fehlercode, keine Signatur). Vorübergehende Fehler (Datei gerade
+            // gesperrt, z. B. Virenscanner/Update) werden beim nächsten Mal neu geprüft – bis dahin: keine Ausnahme.
+            bool stable = facts.SignatureValid || facts.Error.StartsWith("0x", StringComparison.Ordinal)
+                          || facts.Error is "keine Signatur" or "Zertifikat widerrufen";
+            lock (_gate)
+            {
+                SignatureChecks++;
+                if (_signCache.Count > 64) _signCache.Clear();
+                if (stable) _signCache[key] = facts;
+            }
+        }
+        return SignedProgramPolicy.Evaluate(facts, rule) switch
+        {
+            SignedVerdict.Ok => new(ProgramVerdict.Ok, path, facts.Describe()),
+            SignedVerdict.InvalidRule => new(ProgramVerdict.InvalidRule, path, "Signierer oder Originaldateiname fehlt"),
+            SignedVerdict.SignerMismatch => new(ProgramVerdict.SignerMismatch, path, facts.Describe()),
+            SignedVerdict.VersionInfoMismatch => new(ProgramVerdict.VersionInfoMismatch, path, facts.Describe()),
+            _ => new(ProgramVerdict.SignatureInvalid, path, facts.Describe())
+        };
     }
 
     public static string ComputeSha256(string path)
@@ -164,11 +222,16 @@ public sealed class ProgramVerifier
                 || f.Contains('\\') || f.Contains('/')) return;
             if (!folders.Contains(f, StringComparer.OrdinalIgnoreCase)) folders.Add(f);
         }
+        AddFolder(rule.Folder);
         AddFolder(rule.Name);
         AddFolder(exe[..^4]);
 
         foreach (var f in folders)
         {
+            // Programme mit wechselnden Versionsordnern (Roblox: <Ordner>\Versions\version-<kennung>\<exe>) –
+            // neueste Programmdatei zuerst.
+            foreach (var b in new[] { localAppData, programFilesX86, programFiles })
+                if (!string.IsNullOrWhiteSpace(b)) list.AddRange(VersionedCandidates(Path.Combine(b, f, "Versions"), exe));
             if (!string.IsNullOrWhiteSpace(localAppData))
             {
                 list.Add(Path.Combine(localAppData, "Programs", f, exe));
@@ -178,6 +241,20 @@ public sealed class ProgramVerifier
             if (!string.IsNullOrWhiteSpace(programFilesX86)) list.Add(Path.Combine(programFilesX86, f, exe));
         }
         return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static IEnumerable<string> VersionedCandidates(string versionsDir, string exe)
+    {
+        try
+        {
+            if (!Directory.Exists(versionsDir)) return Array.Empty<string>();
+            return Directory.EnumerateDirectories(versionsDir).Take(40)
+                .Select(d => Path.Combine(d, exe))
+                .Where(File.Exists)
+                .OrderByDescending(p => { try { return File.GetLastWriteTimeUtc(p); } catch { return DateTime.MinValue; } })
+                .Take(5).ToList();
+        }
+        catch { return Array.Empty<string>(); }
     }
 
     /// <summary>Erster Installationsort, dessen Datei die Prüfung besteht – sonst der „beste“ Fehlbefund.</summary>

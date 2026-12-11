@@ -22,4 +22,27 @@ public sealed class AppException
 
     /// <summary>„offen“ (wirkt nicht), „sperre“ (auch in der Sperre), „zeit“ (zählt nicht), „beides“.</summary>
     public string Mode { get; set; } = "offen";
+
+    // ---- Ab 0.33.0: Erkennung über die Signatur statt über Prüfsummen (z. B. Roblox Studio, das sich ständig selbst
+    // aktualisiert). Ältere Clients kennen diese Felder nicht; der Server schickt für solche Einträge zusätzlich eine
+    // ungültige Prüfsummen-Markierung („signiert“) mit, damit ein alter Client den Eintrag als unvollständig ablehnt
+    // (statt nur den Dateinamen zu prüfen).
+
+    /// <summary>Art der Erkennung: leer/„pruefsumme“ = Dateiname + SHA-256 (wie bisher), „signiert“ = Authenticode-Signatur.</summary>
+    public string? Match { get; set; }
+
+    /// <summary>Bei „signiert“: erwarteter Signierer (Zertifikat CN oder O), z. B. „Roblox Corporation“.</summary>
+    public string? Signer { get; set; }
+
+    /// <summary>Bei „signiert“: erwarteter Originaldateiname aus den (signierten) Versionsinfos, z. B. „RobloxStudioBeta.exe“.</summary>
+    public string? OriginalFilename { get; set; }
+
+    /// <summary>Bei „signiert“ (optional): Produktname oder Dateibeschreibung muss das enthalten, z. B. „Roblox Studio“.</summary>
+    public string? Product { get; set; }
+
+    /// <summary>
+    /// Optional: Hersteller-Ordner für die Suche nach der Installation mit wechselnden Versionsordnern,
+    /// z. B. „Roblox“ -> %LOCALAPPDATA%\Roblox\Versions\version-…\&lt;exe&gt;.
+    /// </summary>
+    public string? Folder { get; set; }
 }

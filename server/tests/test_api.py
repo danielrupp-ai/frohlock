@@ -899,6 +899,63 @@ def test_windows_program_exception_evoluzzer(client):
     assert cfg(laptop, la)["appExceptions"] == []
 
 
+def test_windows_program_exception_roblox_studio_signed(client):
+    """12.12.2026, Daniel: Roblox Studio zählt bei Renat und Danyil nicht und ist auch bei aufgebrauchtem Limit nutzbar;
+    das Roblox-Spiel bleibt gesperrt. Erkennung „signiert" (Hersteller + Originalname) statt Prüfsumme; Evoluzzer bleibt."""
+    import json
+    import app.db as dbmod
+    with open(PUB_PATH, "rb") as fh:
+        pub = load_pem_public_key(fh.read())
+    _admin_login(client)
+    laptop, la = _pair(client, "Laptop Danyil")
+
+    def cfg():
+        env = client.get(f"/devices/{laptop}/config?have=0", headers=la).json()
+        return json.loads(_verify(pub, env["payloadBase64"], env["signatureBase64"]))
+
+    client.post(f"/admin/devices/{laptop}/program-exceptions",
+                data={"new_name": "Evoluzzer", "new_exe": "Evoluzzer.exe", "new_sha": EVO_SHA, "new_mode": "beides"})
+    page = client.get(f"/admin/devices/{laptop}").text
+    assert "Roblox Studio eintragen" in page and "Roblox Corporation" in page and "Signiert von" in page
+
+    # Unvollständig (kein Hersteller / weder Originalname noch Produkt) -> nichts gespeichert.
+    v0 = configbuilder_version(laptop)
+    for bad in ({"new_signer": "", "new_original": "RobloxStudioBeta.exe"},
+                {"new_signer": "Roblox Corporation", "new_original": "", "new_product": ""},
+                {"new_signer": "Roblox Corporation", "new_original": "C:\\x\\RobloxStudioBeta.exe"}):
+        r = client.post(f"/admin/devices/{laptop}/program-exceptions", follow_redirects=False,
+                        data={"new_name": "Roblox Studio", "new_exe": "RobloxStudioBeta.exe", "new_match": "signiert",
+                              "new_mode": "beides", **bad})
+        assert "ok=signaturfalsch" in r.headers["location"]
+    assert configbuilder_version(laptop) == v0
+
+    # So schickt das Formular nach „Roblox Studio eintragen" (Prüfsummenfeld leer).
+    r = client.post(f"/admin/devices/{laptop}/program-exceptions", follow_redirects=False,
+                    data={"new_name": "Roblox Studio", "new_exe": "RobloxStudioBeta.exe", "new_match": "signiert",
+                          "new_sha": "", "new_signer": "Roblox Corporation", "new_original": "RobloxStudioBeta.exe",
+                          "new_product": "Roblox Studio", "new_folder": "Roblox", "new_mode": "beides"})
+    assert "ok=programm#programme" in r.headers["location"]
+    ex = cfg()["appExceptions"]
+    assert ex[0] == {"name": "Evoluzzer", "exe": "Evoluzzer.exe", "sha256": [EVO_SHA], "mode": "beides"}   # unverändert
+    assert ex[1] == {"name": "Roblox Studio", "exe": "RobloxStudioBeta.exe", "sha256": ["signiert"], "mode": "beides",
+                     "match": "signiert", "signer": "Roblox Corporation", "originalFilename": "RobloxStudioBeta.exe",
+                     "product": "Roblox Studio", "folder": "Roblox"}
+    audit = dbmod.query("SELECT * FROM audit WHERE device_id=? AND action='program-exceptions'", (laptop,))
+    assert "Roblox Studio (RobloxStudioBeta.exe)=beides, signiert von Roblox Corporation" in audit[-1]["detail"]
+
+    # Art ändern über die Tabelle: Signatur-Felder bleiben, ein (nicht vorhandenes) Prüfsummenfeld ändert nichts.
+    client.post(f"/admin/devices/{laptop}/program-exceptions",
+                data={"mode_0": "beides", "sha_0": EVO_SHA, "mode_1": "zeit", "sha_1": "abc"})
+    ex = cfg()["appExceptions"]
+    assert ex[1]["mode"] == "zeit" and ex[1]["signer"] == "Roblox Corporation" and ex[1]["sha256"] == ["signiert"]
+    page = client.get(f"/admin/devices/{laptop}").text
+    assert "Originalname <code>RobloxStudioBeta.exe</code>" in page
+
+    # Entfernen lässt Evoluzzer stehen.
+    client.post(f"/admin/devices/{laptop}/program-exceptions", data={"mode_0": "beides", "sha_0": EVO_SHA, "del_1": "on"})
+    assert [e["name"] for e in cfg()["appExceptions"]] == ["Evoluzzer"]
+
+
 # ---- „Sofort sperren" endet mit dem nächsten Tag (Server entsperrt alte Apps nach dem Tageswechsel) ----
 
 PARENT_REASON = "Mama oder Papa haben das Handy gerade gesperrt. 💛"

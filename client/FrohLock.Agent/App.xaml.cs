@@ -185,9 +185,10 @@ public partial class App : Application
 
             // Ausnahme-Programm: nur mit Antwort des Dienstes und nur in einer Sperre, die es erlaubt – sonst volle Sperre.
             if (locked && status is { ExceptionAllowed: true })
-                _lock?.SetException(true, status.ExceptionName, status.ExceptionInstalled, status.ExceptionForegroundPid, fgPid);
+                _lock?.SetException(true, status.ExceptionPrograms, status.ExceptionName, status.ExceptionInstalled,
+                    status.ExceptionForegroundPid, status.ExceptionForegroundName, fgPid);
             else
-                _lock?.SetException(false, "", false, 0, 0);
+                _lock?.SetException(false, null, "", false, 0, "", 0);
 
             if (locked)
             {

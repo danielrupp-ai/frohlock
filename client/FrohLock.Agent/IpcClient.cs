@@ -44,8 +44,9 @@ public sealed class IpcClient
         => SendAsync(new IpcMessage { Kind = IpcKind.CheckProgram, ForegroundPid = pid }, ct: ct);
 
     /// <summary>Geprüften Pfad des Ausnahme-Programms holen (nur in einer Sperre, die es erlaubt).</summary>
-    public Task<IpcMessage?> LaunchProgramAsync(string localAppData, CancellationToken ct = default)
-        => SendAsync(new IpcMessage { Kind = IpcKind.LaunchProgram, LocalAppData = localAppData }, timeoutMs: 5000, ct: ct);
+    public Task<IpcMessage?> LaunchProgramAsync(string localAppData, string programName = "", CancellationToken ct = default)
+        => SendAsync(new IpcMessage { Kind = IpcKind.LaunchProgram, LocalAppData = localAppData, ProgramName = programName },
+            timeoutMs: 5000, ct: ct);
 
     public Task<IpcMessage?> SubmitPinAsync(string pin, CancellationToken ct = default)
         => SendAsync(new IpcMessage { Kind = IpcKind.SubmitPin, Pin = pin }, ct: ct);

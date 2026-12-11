@@ -123,6 +123,8 @@ public sealed class IpcServer : BackgroundService
                     ExceptionInstalled = ex.Installed,
                     ExceptionForegroundPid = ex.ForegroundPid,
                     ExceptionUncounted = ex.Uncounted,
+                    ExceptionPrograms = ex.Allowed && d.IsLocked ? ex.Programs : null,
+                    ExceptionForegroundName = ex.ForegroundName,
                     Kind = IpcKind.StatusReply,
                     Locked = d.IsLocked,
                     Reason = d.Reason,
@@ -167,12 +169,13 @@ public sealed class IpcServer : BackgroundService
                 {
                     Kind = IpcKind.StatusReply, Locked = _controller.Decide().IsLocked,
                     Success = ex.ForegroundPid > 0 && ex.ForegroundPid == msg.ForegroundPid,
-                    ExceptionForegroundPid = ex.ForegroundPid, ExceptionUncounted = ex.Uncounted
+                    ExceptionForegroundPid = ex.ForegroundPid, ExceptionUncounted = ex.Uncounted,
+                    ExceptionForegroundName = ex.ForegroundName
                 };
             }
             case IpcKind.LaunchProgram:
             {
-                var (ok, path, name) = _controller.GetLaunchPath(msg.LocalAppData);
+                var (ok, path, name) = _controller.GetLaunchPath(msg.LocalAppData, msg.ProgramName);
                 return new IpcMessage
                 {
                     Kind = IpcKind.StatusReply, Locked = _controller.Decide().IsLocked,

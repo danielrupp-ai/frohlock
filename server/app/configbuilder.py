@@ -79,6 +79,28 @@ EVOLUZZER_PRESET = {
     "sha256": ["d34d36f3be1a6c49c56525ae86469b92e4f417ddf0b43cf00dd80c385c4b0562"],
     "mode": "beides",
 }
+# Ab Windows 0.33.0: Erkennung über die Signatur (Daniel 12.12.2026: Roblox Studio zählt bei Renat und Danyil nicht,
+# das Roblox-Spiel selbst bleibt gesperrt). Roblox Studio aktualisiert sich fast wöchentlich in neue Ordner
+# (%LOCALAPPDATA%\Roblox\Versions\version-…) – feste Prüfsummen würden ständig brechen.
+PROGRAM_MATCH_HASH = "pruefsumme"
+PROGRAM_MATCH_SIGNED = "signiert"
+PROGRAM_SIGNED_MIN_WINDOWS = "0.33.0"
+# Ungültige Prüfsumme, die nur an den Client geht: ein alter Client (< 0.33.0) kennt „signiert“ nicht und würde sonst
+# nur den Dateinamen prüfen – mit dieser Markierung lehnt er den Eintrag als unvollständig ab (keine Ausnahme).
+SIGNED_HASH_MARKER = "signiert"
+SIGNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,&()'\-]{1,79}")
+FOLDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.\-]{0,59}")
+PRODUCT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.\-]{2,59}")
+ROBLOX_STUDIO_PRESET = {
+    "name": "Roblox Studio",
+    "exe": "RobloxStudioBeta.exe",
+    "match": PROGRAM_MATCH_SIGNED,
+    "signer": "Roblox Corporation",
+    "originalFilename": "RobloxStudioBeta.exe",
+    "product": "Roblox Studio",
+    "folder": "Roblox",
+    "mode": "beides",
+}
 
 
 def parse_sha_list(raw) -> tuple[list[str], list[str]]:
@@ -97,8 +119,28 @@ def parse_sha_list(raw) -> tuple[list[str], list[str]]:
     return ok, bad
 
 
+def signed_fields(e: dict) -> dict | None:
+    """Bereinigte Felder einer „signiert“-Erkennung – None, wenn unvollständig/ungültig."""
+    signer = str(e.get("signer") or "").strip()
+    original = str(e.get("originalFilename") or "").strip()
+    product = str(e.get("product") or "").strip()
+    folder = str(e.get("folder") or "").strip()
+    if not SIGNER_RE.fullmatch(signer):
+        return None
+    if original and not EXE_RE.fullmatch(original):
+        return None
+    if product and not PRODUCT_RE.fullmatch(product):
+        return None
+    if not original and not product:
+        return None
+    if folder and not FOLDER_RE.fullmatch(folder):
+        folder = ""
+    return {"match": PROGRAM_MATCH_SIGNED, "signer": signer, "originalFilename": original,
+            "product": product, "folder": folder}
+
+
 def program_exceptions(draft: dict) -> list[dict]:
-    """Gespeicherte Programm-Ausnahmen bereinigt: [{name, exe, sha256, mode}]."""
+    """Gespeicherte Programm-Ausnahmen bereinigt: [{name, exe, sha256, mode[, match, signer, originalFilename, product, folder]}]."""
     out, seen = [], set()
     for e in draft.get("programExceptions") or []:
         if not isinstance(e, dict):
@@ -109,8 +151,25 @@ def program_exceptions(draft: dict) -> list[dict]:
         seen.add(exe.lower())
         mode = e.get("mode") if e.get("mode") in PROGRAM_EXCEPTION_MODES else "offen"
         sha, _ = parse_sha_list(e.get("sha256") or [])
-        out.append({"name": (str(e.get("name") or "").strip() or exe[:-4])[:60], "exe": exe,
-                    "sha256": sha[:10], "mode": mode})
+        row = {"name": (str(e.get("name") or "").strip() or exe[:-4])[:60], "exe": exe,
+               "sha256": sha[:10], "mode": mode}
+        if str(e.get("match") or "") == PROGRAM_MATCH_SIGNED:
+            signed = signed_fields(e)
+            if signed is None:
+                continue   # kaputter Signatur-Eintrag: lieber weglassen als nur über den Dateinamen erkennen
+            row.update(signed)
+            row["sha256"] = []
+        out.append(row)
+    return out
+
+
+def program_exceptions_for_client(draft: dict) -> list[dict]:
+    """Für die signierte Windows-Config: „signiert“-Einträge bekommen die Prüfsummen-Markierung für alte Clients."""
+    out = []
+    for e in program_exceptions(draft):
+        if e.get("match") == PROGRAM_MATCH_SIGNED:
+            e = dict(e, sha256=[SIGNED_HASH_MARKER])
+        out.append(e)
     return out
 
 
@@ -190,7 +249,7 @@ def build_full_config(device_id: str) -> dict | None:
     # Windows: Programm-Ausnahmen (ab 0.31.0 wirksam; ältere Windows-Clients überspringen unbekannte Felder –
     # System.Text.Json ignoriert sie, die Signatur gilt über die Bytes). Android/iOS bekommen das Feld nicht.
     if _platform(device_id) == "windows":
-        full["appExceptions"] = program_exceptions(draft)
+        full["appExceptions"] = program_exceptions_for_client(draft)
     return full
 
 

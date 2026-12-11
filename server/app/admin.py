@@ -809,6 +809,9 @@ def _program_exception_context(draft: dict, dev, today_key: str) -> dict:
         "program_exception_min": configbuilder.PROGRAM_EXCEPTION_MIN_WINDOWS,
         "program_exception_supported": bool(ver) and not _version_older(ver, configbuilder.PROGRAM_EXCEPTION_MIN_WINDOWS),
         "evoluzzer_preset": configbuilder.EVOLUZZER_PRESET,
+        "roblox_studio_preset": configbuilder.ROBLOX_STUDIO_PRESET,
+        "program_signed_min": configbuilder.PROGRAM_SIGNED_MIN_WINDOWS,
+        "program_signed_supported": bool(ver) and not _version_older(ver, configbuilder.PROGRAM_SIGNED_MIN_WINDOWS),
         "exempt_today": exempt_today(dev, today_key),
     }
 
@@ -829,7 +832,7 @@ async def set_program_exceptions(request: Request, device_id: str):
             continue
         mode = str(form.get(f"mode_{i}", e["mode"]))
         e["mode"] = mode if mode in configbuilder.PROGRAM_EXCEPTION_MODES else e["mode"]
-        if f"sha_{i}" in form:
+        if f"sha_{i}" in form and e.get("match") != configbuilder.PROGRAM_MATCH_SIGNED:
             sha, bad = configbuilder.parse_sha_list(form.get(f"sha_{i}"))
             if bad:
                 return RedirectResponse(f"/admin/devices/{device_id}?ok=pruefsummefalsch#programme", status_code=303)
@@ -839,18 +842,30 @@ async def set_program_exceptions(request: Request, device_id: str):
     if new_exe:
         if not configbuilder.EXE_RE.fullmatch(new_exe):
             return RedirectResponse(f"/admin/devices/{device_id}?ok=programmfalsch#programme", status_code=303)
-        sha, bad = configbuilder.parse_sha_list(form.get("new_sha", ""))
-        if bad:
-            return RedirectResponse(f"/admin/devices/{device_id}?ok=pruefsummefalsch#programme", status_code=303)
         mode = str(form.get("new_mode", "offen"))
         entry = {"name": (str(form.get("new_name", "") or "").strip() or new_exe[:-4])[:60], "exe": new_exe,
-                 "sha256": sha[:10], "mode": mode if mode in configbuilder.PROGRAM_EXCEPTION_MODES else "offen"}
+                 "sha256": [], "mode": mode if mode in configbuilder.PROGRAM_EXCEPTION_MODES else "offen"}
+        if str(form.get("new_match", "") or "") == configbuilder.PROGRAM_MATCH_SIGNED:
+            # Erkennung über die Signatur (ab 0.33.0): Hersteller + Originaldateiname (und/oder Produkt).
+            signed = configbuilder.signed_fields({
+                "signer": form.get("new_signer", ""), "originalFilename": form.get("new_original", ""),
+                "product": form.get("new_product", ""), "folder": form.get("new_folder", "")})
+            if signed is None:
+                return RedirectResponse(f"/admin/devices/{device_id}?ok=signaturfalsch#programme", status_code=303)
+            entry.update(signed)
+        else:
+            sha, bad = configbuilder.parse_sha_list(form.get("new_sha", ""))
+            if bad:
+                return RedirectResponse(f"/admin/devices/{device_id}?ok=pruefsummefalsch#programme", status_code=303)
+            entry["sha256"] = sha[:10]
         # Gleiche Programmdatei schon da -> ersetzen statt doppelt.
         keep = [e for e in keep if e["exe"].lower() != new_exe.lower()] + [entry]
     draft["programExceptions"] = keep
     v = configbuilder.save_draft(device_id, draft)
     db.audit(request.session["admin_user"], "program-exceptions", device_id,
-             (", ".join(f"{e['name']} ({e['exe']})={e['mode']}, {len(e['sha256'])} Prüfsumme(n)" for e in keep) or "keine")
+             (", ".join(f"{e['name']} ({e['exe']})={e['mode']}, "
+                        + (f"signiert von {e['signer']}" if e.get("match") == configbuilder.PROGRAM_MATCH_SIGNED
+                           else f"{len(e['sha256'])} Prüfsumme(n)") for e in keep) or "keine")
              + f" v{v}")
     return RedirectResponse(f"/admin/devices/{device_id}?ok=programm#programme", status_code=303)
 

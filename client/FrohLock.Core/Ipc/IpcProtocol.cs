@@ -88,4 +88,20 @@ public sealed class IpcMessage
     public bool ExceptionUncounted { get; set; }
     /// <summary>Dienst -> Agent (LaunchProgram): geprüfter Pfad zum Starten.</summary>
     public string ProgramPath { get; set; } = "";
+
+    // ---- Mehrere Ausnahme-Programme (ab 0.33.0, z. B. Evoluzzer + Roblox Studio) ----
+    /// <summary>Dienst -> Agent: alle in dieser Sperre anbietbaren Programme (je ein Knopf).</summary>
+    public List<ExceptionProgramInfo>? ExceptionPrograms { get; set; }
+    /// <summary>Dienst -> Agent (GetStatus/CheckProgram): Name des geprüften Vordergrund-Programms.</summary>
+    public string ExceptionForegroundName { get; set; } = "";
+    /// <summary>Agent -> Dienst (LaunchProgram): welches Programm der Knopf starten soll (leer = das erste).</summary>
+    public string ProgramName { get; set; } = "";
+}
+
+/// <summary>Ein in der Sperre anbietbares Ausnahme-Programm (Anzeigename, Knopftext, installiert + geprüft?).</summary>
+public sealed class ExceptionProgramInfo
+{
+    public string Name { get; set; } = "";
+    public string Label { get; set; } = "";
+    public bool Installed { get; set; }
 }

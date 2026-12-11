@@ -1,4 +1,5 @@
 using FrohLock.Core;
+using FrohLock.Core.Ipc;
 using FrohLock.Core.Crypto;
 using FrohLock.Core.Logging;
 using FrohLock.Core.Models;
@@ -422,7 +423,17 @@ public sealed class EnforcementController
         => string.IsNullOrWhiteSpace(e.Name) ? e.Exe : e.Name.Trim();
 
     /// <summary>Ergebnis für den Sperrbildschirm.</summary>
-    public sealed record ExceptionView(bool Allowed, string Name, bool Installed, int ForegroundPid, bool Uncounted);
+    public sealed record ExceptionView(bool Allowed, string Name, bool Installed, int ForegroundPid, bool Uncounted)
+    {
+        /// <summary>Ab 0.33.0: ALLE in dieser Sperre anbietbaren Programme (Evoluzzer, Roblox Studio …) – je ein Knopf.</summary>
+        public List<ExceptionProgramInfo> Programs { get; init; } = new();
+        /// <summary>Name des geprüften, jetzt erlaubten Vordergrund-Programms (leer = keins).</summary>
+        public string ForegroundName { get; init; } = "";
+    }
+
+    /// <summary>Knopf-Beschriftung: Spiele „spielen“, signierte Werkzeuge (Roblox Studio) „öffnen“.</summary>
+    private static string LaunchLabel(AppException e)
+        => SignedProgramPolicy.IsSignedRule(e) ? $"🛠 {DisplayName(e)} öffnen" : $"🎮 {DisplayName(e)} spielen";
 
     private AppException? ExceptionForegroundNoLock()
         => _fgRule is not null && Interop.AwakeClock.SecondsSince(_fgAwake100ns) < ForegroundFreshSeconds ? _fgRule : null;
@@ -472,15 +483,26 @@ public sealed class EnforcementController
                 if (trustedReporter) StampForeground(null, 0);
                 return new ExceptionView(false, "", false, 0, false);
             }
-            var lockRule = d.IsLocked && lockOk ? rules.FirstOrDefault(r => AppExceptionPolicy.AllowsDuringLock(r.Mode)) : null;
-            bool installed = lockRule is not null && checkInstalled && _guard.FindInstalled(lockRule, localAppData).Ok;
+            var lockRules = d.IsLocked && lockOk ? rules.Where(r => AppExceptionPolicy.AllowsDuringLock(r.Mode)).ToList() : new List<AppException>();
+            var programs = lockRules.Select(r => new ExceptionProgramInfo
+            {
+                Name = DisplayName(r),
+                Label = LaunchLabel(r),
+                Installed = checkInstalled && _guard.FindInstalled(r, localAppData).Ok
+            }).ToList();
+            var lockRule = lockRules.FirstOrDefault();
+            bool installed = programs.Count > 0 && programs[0].Installed;
             var fg = foregroundPid > 4 ? _guard.MatchProcess(foregroundPid, rules) : null;
             bool fgAllowed = AppExceptionPolicy.ForegroundAllowed(fg, d.IsLocked, lockOk);
             if (trustedReporter) StampForeground(fg, foregroundPid);
-            // Name: in der Sperre das anbietbare Programm (Knopf), sonst das gerade vorn laufende (Zeit-Anzeige).
+            // Name: in der Sperre das (erste) anbietbare Programm (Knopf), sonst das gerade vorn laufende (Zeit-Anzeige).
             string name = lockRule is not null ? DisplayName(lockRule) : (fgAllowed ? DisplayName(fg!) : "");
             return new ExceptionView(lockRule is not null, name, installed,
-                fgAllowed ? foregroundPid : 0, fgAllowed && !d.IsLocked && AppExceptionPolicy.Uncounted(fg!.Mode));
+                fgAllowed ? foregroundPid : 0, fgAllowed && !d.IsLocked && AppExceptionPolicy.Uncounted(fg!.Mode))
+            {
+                Programs = programs,
+                ForegroundName = fgAllowed ? DisplayName(fg!) : ""
+            };
         }
         catch
         {
@@ -510,12 +532,16 @@ public sealed class EnforcementController
     }
 
     /// <summary>Knopf „🎮 … spielen“: geprüften Pfad liefern – nur in einer Sperre, die die Ausnahme erlaubt.</summary>
-    public (bool ok, string path, string name) GetLaunchPath(string? localAppData)
+    public (bool ok, string path, string name) GetLaunchPath(string? localAppData, string? programName = null)
     {
         try
         {
             var (rules, d, lockOk) = ExceptionContext();
-            var rule = d.IsLocked && lockOk ? rules.FirstOrDefault(r => AppExceptionPolicy.AllowsDuringLock(r.Mode)) : null;
+            var allowed = d.IsLocked && lockOk ? rules.Where(r => AppExceptionPolicy.AllowsDuringLock(r.Mode)).ToList() : new List<AppException>();
+            // Ab 0.33.0 nennt der Knopf das Programm; ohne Namen (älterer Sperrbildschirm) das erste.
+            var rule = string.IsNullOrWhiteSpace(programName)
+                ? allowed.FirstOrDefault()
+                : allowed.FirstOrDefault(r => string.Equals(DisplayName(r), programName.Trim(), StringComparison.OrdinalIgnoreCase));
             if (rule is null) return (false, "", "");
             var found = _guard.FindInstalled(rule, localAppData);
             if (!found.Ok) return (false, "", DisplayName(rule));

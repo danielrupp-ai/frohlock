@@ -35,7 +35,19 @@ public static class AppExceptionPolicy
 
     /// <summary>Hat der Eintrag überhaupt eine Wirkung (gültige Art + Programmdatei)?</summary>
     public static bool IsEffective(AppException? e)
-        => e is not null && ProgramVerifier.IsValidExeName(e.Exe) && (AllowsDuringLock(e.Mode) || Uncounted(e.Mode));
+        => e is not null && ProgramVerifier.IsValidExeName(e.Exe) && (AllowsDuringLock(e.Mode) || Uncounted(e.Mode))
+           && KnownMatch(e);
+
+    /// <summary>
+    /// Erkennungsart bekannt? Leer/„pruefsumme“ = Prüfsumme (bis 0.32.0 einzige Art), „signiert“ nur vollständig
+    /// (ab 0.33.0). Eine unbekannte künftige Art wirkt nicht (im Zweifel keine Ausnahme).
+    /// </summary>
+    private static bool KnownMatch(AppException e)
+    {
+        var m = (e.Match ?? "").Trim().ToLowerInvariant();
+        if (m.Length == 0 || m == SignedProgramPolicy.MatchHash) return true;
+        return SignedProgramPolicy.RuleComplete(e);
+    }
 
     /// <summary>Wirksame Einträge der Konfiguration (Null-/Müll-sicher).</summary>
     public static List<AppException> Effective(LockConfig? config)

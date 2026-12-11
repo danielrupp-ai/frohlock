@@ -16,7 +16,7 @@ namespace FrohLock.Service;
 [SupportedOSPlatform("windows")]
 internal sealed class ProgramGuard
 {
-    private readonly ProgramVerifier _verifier = new(ProcessInfo.ChangeTimeUtc);
+    private readonly ProgramVerifier _verifier = new(ProcessInfo.ChangeTimeUtc, new AuthenticodeInspector());
     private readonly AuditLog _audit;
     private readonly object _gate = new();
     private readonly Dictionary<int, (DateTime start, AppException? rule, DateTime atUtc, string rulesKey)> _pidCache = new();
@@ -28,7 +28,7 @@ internal sealed class ProgramGuard
     public ProgramGuard(AuditLog audit) => _audit = audit;
 
     private static string RulesKey(IReadOnlyList<AppException> rules)
-        => string.Join(";", rules.Select(r => $"{r.Exe}|{r.Mode}|{string.Join(",", r.Sha256 ?? new List<string>())}"));
+        => string.Join(";", rules.Select(r => $"{r.Exe}|{r.Mode}|{string.Join(",", r.Sha256 ?? new List<string>())}|{r.Match}|{r.Signer}|{r.OriginalFilename}|{r.Product}"));
 
     /// <summary>Passende (geprüfte) Ausnahme für den Prozess – oder null.</summary>
     public AppException? MatchProcess(int pid, IReadOnlyList<AppException> rules)
@@ -58,7 +58,9 @@ internal sealed class ProgramGuard
                     $"⚠ „{rule.Name}“ abgelehnt: {Explain(check)} ({snap.ImagePath})");
                 continue;
             }
-            if (!ProgramVerifier.ArgumentsAllowed(snap.CommandLine))
+            // Die Startparameter-Prüfung gilt der allgemeinen Godot-Laufzeit (Evoluzzer). Ein signiertes Programm
+            // (Roblox Studio) bleibt mit jedem Parameter dasselbe Programm – z. B. beim Öffnen einer .rbxl-Datei.
+            if (!SignedProgramPolicy.IsSignedRule(rule) && !ProgramVerifier.ArgumentsAllowed(snap.CommandLine))
             {
                 AuditOnce($"{snap.ImagePath}|args",
                     $"⚠ „{rule.Name}“ abgelehnt: verdächtige Startparameter ({Short(snap.CommandLine)})");
@@ -126,6 +128,9 @@ internal sealed class ProgramGuard
         ProgramVerdict.Unreadable => "Datei nicht lesbar",
         ProgramVerdict.InvalidRule => "Ausnahme unvollständig" + (c.Detail.Length > 0 ? $" – {c.Detail}" : ""),
         ProgramVerdict.NotFound => "nicht gefunden",
+        ProgramVerdict.SignatureInvalid => "Signatur nicht gültig/prüfbar" + (c.Detail.Length > 0 ? $" – {c.Detail}" : ""),
+        ProgramVerdict.SignerMismatch => "falscher Hersteller" + (c.Detail.Length > 0 ? $" – {c.Detail}" : ""),
+        ProgramVerdict.VersionInfoMismatch => "anderes Programm desselben Herstellers" + (c.Detail.Length > 0 ? $" – {c.Detail}" : ""),
         _ => c.Verdict.ToString()
     };
 
