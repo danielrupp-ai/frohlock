@@ -63,6 +63,11 @@ data class LockConfig(
     val alwaysAllowedApps: List<String> = DEFAULT_ALLOWED_APPS,
     /** Ausnahme „zählt nicht zur Bildschirmzeit“: Zeit in diesen Apps (Paketnamen) senkt das Tageslimit nicht. */
     val uncountedApps: List<String> = emptyList(),
+    /**
+     * Strafe für EINE falsche Eltern-PIN (14.12.2026): Auszeit in Minuten + PIN gesperrt, bis die Auszeit
+     * abgelaufen ist oder die Eltern-App sie aufhebt. 0 = aus (altes Verhalten: 8 Fehlversuche je Tag).
+     */
+    val pinPenaltyMinutes: Int = DEFAULT_PIN_PENALTY_MINUTES,
 ) {
     fun effectiveDailyBudget(dow: Int): Int {
         if (dailyBudgetByWeekday.size == 7) {
@@ -76,6 +81,8 @@ data class LockConfig(
 
     companion object {
         /** Telegram (Play + Direkt-APK) und Signal – gilt, solange der Server nichts anderes schickt. */
+        const val DEFAULT_PIN_PENALTY_MINUTES = 120
+
         val DEFAULT_ALLOWED_APPS = listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thoughtcrime.securesms")
 
         fun fromJson(o: JSONObject): LockConfig {
@@ -101,6 +108,8 @@ data class LockConfig(
                 alwaysAllowedApps = if (allowed == null) DEFAULT_ALLOWED_APPS
                     else (0 until allowed.length()).map { allowed.optString(it).trim() }.filter { it.isNotEmpty() },
                 uncountedApps = (0 until uncounted.length()).map { uncounted.optString(it).trim() }.filter { it.isNotEmpty() },
+                pinPenaltyMinutes = (if (o.has("pinPenaltyMinutes") && !o.isNull("pinPenaltyMinutes"))
+                    o.optInt("pinPenaltyMinutes", DEFAULT_PIN_PENALTY_MINUTES) else DEFAULT_PIN_PENALTY_MINUTES).coerceIn(0, 24 * 60),
             )
         }
     }

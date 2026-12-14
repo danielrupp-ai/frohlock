@@ -45,6 +45,11 @@ public sealed class RuntimeState
     public int PenaltyCount { get; set; }               // wie oft (für den Text „2× gestört")
     public int PenaltyTotalMinutes { get; set; }        // verhängte Minuten insgesamt (15, 30, …)
     public List<string> ExecutedCommandIds { get; set; } = new(); // Schutz gegen doppelt zugestellte Befehle
+    /// <summary>
+    /// PIN-Sperre (ab 0.34.0): nach EINER falschen Eltern-PIN gesperrt (Auszeit läuft), die Eltern-PIN wird bis
+    /// zur Freigabe abgelehnt. Endet mit Ablauf der Auszeit, „Auszeit aufheben“, Fern-Entsperren oder Master-PIN.
+    /// </summary>
+    public bool PinLockout { get; set; }
 
     // Letzter Takt der Hauptschleife: normale Uhr + Windows-Uhr ohne Schlafzeit (100-ns-Einheiten).
     // Damit erkennt ein neu gestarteter Dienst, ob er bei WACHEM Laptop gefehlt hat.

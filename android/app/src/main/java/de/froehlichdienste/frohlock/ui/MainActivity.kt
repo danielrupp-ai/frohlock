@@ -119,6 +119,7 @@ class MainActivity : Activity() {
         val d = e.decide()
         state.text = when {
             !e.isConfigured -> "Noch nicht eingerichtet"
+            d.reason.startsWith(PenaltyPolicy.PIN_REASON_PREFIX) -> "🔒 Pause nach falscher PIN – noch ${PenaltyPolicy.formatCountdown(e.penaltySeconds())}"
             PenaltyPolicy.isPenaltyReason(d.reason) -> "⏳ Auszeit – noch ${PenaltyPolicy.formatCountdown(e.penaltySeconds())}"
             d.locked -> "🌙 Gesperrt"
             e.unlockUntilLabel() != null -> "🔓 Freigegeben bis ${e.unlockUntilLabel()} Uhr"

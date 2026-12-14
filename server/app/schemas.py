@@ -55,6 +55,8 @@ class HeartbeatIn(BaseModel):
     screenActive: bool = True
     penaltySecondsRemaining: int = 0
     penaltyCount: int = 0
+    # Ab Windows 0.34.0: PIN-Sperre nach falscher Eltern-PIN aktiv (nur Eltern-App/Master-PIN geben frei).
+    pinLockout: bool | None = None
     agentAliveAgeSeconds: int = -1
     recentAudit: str = ""
     # Windows ab 0.31.0: Zeit in Ausnahme-Programmen (z. B. Evoluzzer), die NICHT zur Bildschirmzeit zählt.

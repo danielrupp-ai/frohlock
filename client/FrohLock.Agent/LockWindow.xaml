@@ -127,6 +127,14 @@
               HorizontalAlignment="Center">
         <StackPanel>
           <TextBlock Text="🔒 Nur für Eltern" FontSize="13" Opacity="0.85" HorizontalAlignment="Center" Margin="0,0,0,8"/>
+          <!-- PIN-Sperre nach falscher PIN (ab 0.34.0): PIN-Feld zu, nur die Eltern-App gibt frei.
+               „Notfall-Schlüssel“ blendet das Feld für die Master-PIN wieder ein. -->
+          <TextBlock x:Name="PinLockedText" Visibility="Collapsed" FontSize="14" TextWrapping="Wrap" TextAlignment="Center"
+                     HorizontalAlignment="Center" Margin="0,0,0,6"
+                     Text="🔑 Die PIN-Eingabe macht gerade Pause. Mama oder Papa können den Laptop über ihre App freigeben."/>
+          <TextBlock x:Name="EmergencyKeyText" Visibility="Collapsed" Text="Notfall-Schlüssel" FontSize="11" Opacity="0.5"
+                     HorizontalAlignment="Center" Cursor="Hand" TextDecorations="Underline"
+                     MouseLeftButtonUp="EmergencyKey_Click"/>
           <PasswordBox x:Name="PinBox" FontSize="20" Padding="10" MaxLength="32"
                        Background="#33101B3A" Foreground="White" CaretBrush="White"
                        BorderBrush="#55FFFFFF" KeyDown="PinBox_KeyDown"/>

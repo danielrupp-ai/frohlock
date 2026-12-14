@@ -41,12 +41,40 @@ class ParentActivity : Activity() {
         if (Guard.enforcer.isConfigured && !isChangingConfigurations) finish()
     }
 
-    private fun showGate(error: String?) {
+    private val ui = android.os.Handler(android.os.Looper.getMainLooper())
+    private var countdown: android.widget.TextView? = null
+    private val ticker = object : Runnable {
+        override fun run() {
+            val tv = countdown ?: return
+            if (!Guard.enforcer.pinLockedOut()) { showGate(null); return }
+            tv.text = lockoutText()
+            ui.postDelayed(this, 1000)
+        }
+    }
+
+    private fun lockoutText() =
+        "Hier wurde eine falsche PIN eingetippt – das kann passieren. 💛\n" +
+        "Darum ist die PIN jetzt eine Weile gesperrt. Mama oder Papa können sie in ihrer App wieder freigeben.\n" +
+        "Sonst geht es von selbst weiter in: ${de.froehlichdienste.frohlock.core.PenaltyPolicy.formatCountdown(Guard.enforcer.penaltySeconds())}"
+
+    override fun onDestroy() { ui.removeCallbacks(ticker); super.onDestroy() }
+
+    private fun showGate(error: String?, masterOnly: Boolean = false) {
+        ui.removeCallbacks(ticker); countdown = null
         col.removeAllViews()
         col.addView(Ui.text(this, "Eltern-Bereich", 28f, bold = true))
-        col.addView(Ui.text(this, "Nur für Mama und Papa. 💛", 16f, 0xDDFFFFFF.toInt()))
+        val lockedOut = Guard.enforcer.pinLockedOut()
+        if (lockedOut && !masterOnly) {
+            // PIN-Sperre nach einer falschen Eingabe: kein PIN-Feld – nur die Eltern-App (oder die Master-PIN) hilft.
+            col.addView(Ui.text(this, "Die PIN macht gerade Pause 🔒", 18f, bold = true))
+            countdown = Ui.text(this, lockoutText(), 16f, 0xEEFFFFFF.toInt()).also { col.addView(it) }
+            col.addView(Ui.button(this, "🗝  Notfall-Schlüssel (Master-PIN)", primary = false) { showGate(null, masterOnly = true) })
+            ui.postDelayed(ticker, 1000)
+            return
+        }
+        col.addView(Ui.text(this, if (masterOnly) "Nur die Master-PIN hilft jetzt." else "Nur für Mama und Papa. 💛", 16f, 0xDDFFFFFF.toInt()))
         if (error != null) col.addView(Ui.text(this, error, 15f, Ui.BAD))
-        val pin = Ui.pinInput(this)
+        val pin = Ui.pinInput(this, if (masterOnly) "Master-PIN" else "Eltern-PIN")
         col.addView(pin)
         col.addView(Ui.keyboardToggle(this, pin))
         col.addView(Ui.button(this, "Öffnen") {
@@ -55,9 +83,17 @@ class ParentActivity : Activity() {
             Thread {
                 val r = Guard.enforcer.checkPin(entered)   // PBKDF2 – nicht im Bedien-Thread
                 runOnUiThread {
-                    if (r.ok) { unlocked = true; showMenu() }
-                    else showGate(if (r.remaining == 0) "Zu viele Fehlversuche heute – nur noch die Master-PIN hilft."
-                                  else "Falsche PIN. Noch ${r.remaining} Versuche heute.")
+                    when {
+                        r.ok -> { unlocked = true; GuardService.poke(this); showMenu() }
+                        r.lockout -> {
+                            GuardService.poke(this)
+                            // Eltern sollen es gleich in ihrer App sehen: sofort abgleichen (Heartbeat + Protokoll).
+                            if (r.penaltyMinutes > 0) GuardService.syncNow(this)
+                            showGate(null)
+                        }
+                        else -> showGate(if (r.remaining == 0) "Zu viele Fehlversuche heute – nur noch die Master-PIN hilft."
+                                         else "Falsche PIN. Noch ${r.remaining} Versuche heute.")
+                    }
                 }
             }.start()
         })

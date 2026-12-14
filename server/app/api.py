@@ -7,7 +7,7 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from . import alerts, android, configbuilder, db, shared
+from . import alerts, android, configbuilder, db, pinlog, shared
 from .config import settings
 from .schemas import ConfigDraft, HeartbeatIn, RegisterRequest, RegisterResponse
 from .security import authed_device, hash_token, new_token
@@ -158,7 +158,12 @@ def get_config(device_id: str, request: Request, response: Response, have: int =
 def set_config_draft(device_id: str, draft: ConfigDraft, request: Request):
     """Setup (Eltern) legt Zeitplan + PIN-Hash fest. PIN kommt nie im Klartext."""
     _require_self(request, device_id)
-    version = configbuilder.save_draft(device_id, draft.model_dump())
+    new_draft = draft.model_dump()
+    # Nur im Admin einstellbar: bei erneuter Einrichtung am Gerät nicht still auf den Standard zurücksetzen.
+    prev = configbuilder.get_stored(device_id)
+    if prev and "pinPenaltyMinutes" in prev[1]:
+        new_draft["pinPenaltyMinutes"] = prev[1]["pinPenaltyMinutes"]
+    version = configbuilder.save_draft(device_id, new_draft)
     if draft.resetEmail:
         with db.tx() as c:
             c.execute("UPDATE devices SET reset_email=? WHERE id=?", (draft.resetEmail.strip(), device_id))
@@ -208,6 +213,19 @@ def heartbeat(device_id: str, hb: HeartbeatIn, request: Request):
             # (sonst flösse die Zeit ins gemeinsame Tageskonto).
             c.execute("UPDATE devices SET exempt_minutes=?, exempt_detail=? WHERE id=?",
                       (max(0, int(hb.exemptMinutesToday or 0)), json.dumps(_clean_exempt(hb.exemptPrograms)), device_id))
+        c.execute("UPDATE devices SET pin_lockout=? WHERE id=?", (1 if hb.pinLockout else 0, device_id))
+        # Anmeldeversuche (PIN-Zeilen des Protokolls) dauerhaft merken – Fehler hier dürfen den Heartbeat nie kippen.
+        try:
+            c.execute("SAVEPOINT pin_attempts")
+            pinlog.record(c, device_id, hb.recentAudit)
+            c.execute("RELEASE SAVEPOINT pin_attempts")
+        except Exception:
+            log.exception("Anmeldeversuche nicht gespeichert (device %s)", device_id)
+            try:
+                c.execute("ROLLBACK TO SAVEPOINT pin_attempts")
+                c.execute("RELEASE SAVEPOINT pin_attempts")
+            except Exception:
+                pass
         alerts.on_heartbeat_seen(c, device_id, now)
         new_lines = _remember_gap_alerts(c, device_id, hb.recentAudit)
         alerts.on_new_lines(c, device_id, new_lines, now)

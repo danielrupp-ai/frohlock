@@ -51,6 +51,8 @@ class Enforcer(
     private val persist: (RuntimeState) -> Unit,
     /** „das Handy" / „das Tablet" für kindgerechte Texte. */
     private val deviceWord: String = "das Handy",
+    /** Master-PIN-Prüfung (für Tests austauschbar). */
+    private val isMaster: (String) -> Boolean = MasterPin::isMaster,
 ) {
     private val lock = Any()
     private var config: LockConfig? = null
@@ -79,9 +81,24 @@ class Enforcer(
 
     fun decide(): Decision = synchronized(lock) {
         expireForcedLock()
+        expirePinLockout()
         val d = decideBase()
         val c = config
-        if (c == null || !c.hasPin || masterActive()) d else PenaltyPolicy.apply(d, state.penaltySecondsRemaining)
+        if (c == null || !c.hasPin || masterActive()) d
+        else PenaltyPolicy.apply(d, state.penaltySecondsRemaining, pinLockout = state.pinLockout)
+    }
+
+    /** PIN-Sperre hängt an der Auszeit: ist keine Auszeit mehr offen (gleich aus welchem Grund), endet sie. */
+    private fun expirePinLockout() {
+        if (state.pinLockout && state.penaltySecondsRemaining <= 0) endPinLockout("Auszeit vorbei")
+    }
+
+    /** PIN-Sperre aufheben (Aufrufer hält [lock]). */
+    private fun endPinLockout(reason: String) {
+        if (!state.pinLockout) return
+        state.pinLockout = false
+        save()
+        audit.write("PIN", "PIN-Sperre aufgehoben ($reason)")
     }
 
     private fun decideBase(): Decision {
@@ -105,33 +122,78 @@ class Enforcer(
 
     // ---------- PIN ----------
 
-    data class PinResult(val ok: Boolean, val master: Boolean, val remaining: Int)
+    /**
+     * [lockout] = PIN ist nach einer falschen Eingabe gesperrt (nur Eltern-App/Master-PIN helfen),
+     * [penaltyMinutes] = gerade dafür verhängte Auszeit (0 = keine neue).
+     */
+    data class PinResult(val ok: Boolean, val master: Boolean, val remaining: Int,
+                         val lockout: Boolean = false, val penaltyMinutes: Int = 0)
 
-    /** PIN prüfen (Fehlversuche zählen). Bei Erfolg KEINE Entsperrung – das entscheidet der Aufrufer. */
-    fun checkPin(pin: String): PinResult = synchronized(lock) {
-        if (MasterPin.isMaster(pin)) {
-            audit.write("PIN", "MASTER-PIN akzeptiert")
+    /**
+     * PIN im Eltern-Bereich prüfen (Fehlversuche zählen, Strafe bei falscher PIN).
+     * Bei Erfolg KEINE Entsperrung – das entscheidet der Aufrufer.
+     */
+    fun checkPin(pin: String): PinResult = synchronized(lock) { verifyPin(pin, "Eltern-Bereich geöffnet") }
+
+    /**
+     * Gemeinsame PIN-Prüfung. Protokolliert jeden Versuch als Kategorie PIN – nie die eingetippten Ziffern.
+     * Reihenfolge: Master-PIN (hebt alles auf) > PIN-Sperre > Tageslimit > Prüfung.
+     */
+    private fun verifyPin(pin: String, okText: String?): PinResult {
+        if (isMaster(pin)) {
+            val hadLockout = state.pinLockout
+            if (hadLockout || state.penaltySecondsRemaining > 0) {
+                state.pinLockout = false
+                state.clearPenalty()
+                state.pinFailuresToday = 0
+                save()
+            }
+            audit.write("PIN", "MASTER-PIN akzeptiert" + if (hadLockout) " – PIN-Sperre und Auszeit aufgehoben" else "")
             return PinResult(true, true, MAX_PIN_FAILURES)
         }
         val c = config ?: return PinResult(false, false, 0)
         if (!c.hasPin) return PinResult(false, false, 0)
+        expirePinLockout()
+        if (state.pinLockout) {
+            // Auch die richtige PIN zählt jetzt nicht – keine neue Strafe, nur festhalten.
+            audit.write("PIN", "Abgelehnt: gesperrt nach falscher PIN – nur Eltern-App")
+            return PinResult(false, false, 0, lockout = true)
+        }
         val today = localNow().toLocalDate()
         if (state.pinFailures(today) >= MAX_PIN_FAILURES) {
             audit.write("PIN", "Abgelehnt: Tages-Fehlversuchslimit erreicht")
             return PinResult(false, false, 0)
         }
         if (PinHasher.verify(pin, c.pinHash, c.pinSalt, c.pinIterations)) {
+            if (okText != null) audit.write("PIN", "Korrekt – $okText")
             return PinResult(true, false, MAX_PIN_FAILURES - state.pinFailures(today))
         }
         state.registerPinFailure(today)
+        val penalty = c.pinPenaltyMinutes
+        if (penalty > 0) {
+            state.penaltySecondsRemaining += penalty * 60L
+            state.penaltyCount++
+            state.penaltyTotalMinutes += penalty
+            state.pinLockout = true
+            save()
+            audit.write("PIN", "Falsch – Strafe $penalty min, PIN gesperrt")
+            audit.write("AUSZEIT", "+$penalty min (falsche Eltern-PIN) – offen jetzt ${PenaltyPolicy.formatCountdown(state.penaltySecondsRemaining)}")
+            return PinResult(false, false, maxOf(0, MAX_PIN_FAILURES - state.pinFailuresToday), lockout = true, penaltyMinutes = penalty)
+        }
         save()
         audit.write("PIN", "Falsch (#${state.pinFailuresToday})")
-        PinResult(false, false, maxOf(0, MAX_PIN_FAILURES - state.pinFailuresToday))
+        return PinResult(false, false, maxOf(0, MAX_PIN_FAILURES - state.pinFailuresToday))
+    }
+
+    /** Läuft die PIN-Sperre nach einer falschen Eingabe? (Sperrbildschirm/Eltern-Bereich zeigen dann kein PIN-Feld.) */
+    fun pinLockedOut(): Boolean = synchronized(lock) {
+        expirePinLockout()
+        state.pinLockout && config?.hasPin == true
     }
 
     /** PIN am Sperrbildschirm: entsperrt für [minutes] (Standard = Einstellung der Eltern). */
     fun submitPin(pin: String, minutes: Int? = null): PinResult = synchronized(lock) {
-        val r = checkPin(pin)
+        val r = verifyPin(pin, null)
         if (!r.ok) return r
         if (r.master) {
             state.masterUnlockUntilUnix = nowUnix() + 8 * 3600
@@ -220,6 +282,7 @@ class Enforcer(
         state.forcedLockMessage = ""
         state.forcedLockDay = ""
         state.clearPenalty()
+        endPinLockout(reason)
         save()
         audit.write("UNLOCK", "Entsperrt für $minutes min: $reason")
     }
@@ -234,10 +297,12 @@ class Enforcer(
     }
 
     fun clearPenalty(reason: String) = synchronized(lock) {
-        if (state.penaltySecondsRemaining <= 0 && state.penaltyCount == 0) return
+        val hadLockout = state.pinLockout
+        if (state.penaltySecondsRemaining <= 0 && state.penaltyCount == 0 && !hadLockout) return
         state.clearPenalty()
         save()
         audit.write("AUSZEIT", "Aufgehoben ($reason)")
+        endPinLockout("Auszeit aufgehoben: $reason")
     }
 
     // ---------- Nachricht der Eltern ----------
@@ -272,6 +337,7 @@ class Enforcer(
             state.clearPenalty()
             save()
             audit.write("AUSZEIT", "Abgelaufen – $deviceWord ist wieder frei")
+            endPinLockout("Auszeit abgelaufen")
         }
     }
 
@@ -420,6 +486,7 @@ class Enforcer(
             .put("screenActive", screenActive)
             .put("penaltySecondsRemaining", state.penaltySecondsRemaining)
             .put("penaltyCount", state.penaltyCount)
+            .put("pinLockout", state.pinLockout)
             .put("agentAliveAgeSeconds", agentAliveAgeSeconds)
             .put("recentAudit", audit.tail(40).joinToString("\n"))
     }

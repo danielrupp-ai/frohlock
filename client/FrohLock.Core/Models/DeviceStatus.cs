@@ -29,6 +29,8 @@ public sealed class DeviceStatus
     public long PenaltySecondsRemaining { get; set; }
     public int PenaltyCount { get; set; }
     public int PenaltyTotalMinutes { get; set; }
+    /// <summary>PIN-Sperre nach falscher Eltern-PIN aktiv (ab 0.34.0) – frei nur über die Eltern-App oder Master-PIN.</summary>
+    public bool PinLockout { get; set; }
 
     /// <summary>Sekunden seit letztem Overlay-Agent-Lebenszeichen; -1 = nie/kein Agent (Diagnose).</summary>
     public int AgentAliveAgeSeconds { get; set; } = -1;

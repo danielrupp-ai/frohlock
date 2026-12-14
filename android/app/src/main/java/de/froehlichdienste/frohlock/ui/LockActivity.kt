@@ -43,6 +43,15 @@ class LockActivity : Activity() {
     private lateinit var sweet: TextView
     private lateinit var pinPanel: LinearLayout
     private lateinit var pinMsg: TextView
+    private lateinit var pinField: android.widget.EditText
+    private lateinit var pinToggle: View
+    private lateinit var pinRow: View
+    private lateinit var pinHead: TextView
+    private lateinit var lockoutMsg: TextView
+    private lateinit var emergencyKey: View
+    private lateinit var parentButton: android.widget.Button
+    /** Während der PIN-Sperre: Eltern haben „Notfall-Schlüssel“ getippt → Feld nur für die Master-PIN. */
+    private var masterMode = false
     private lateinit var rearm: View
     private var sweetIdx = -1
     private var leaving = false
@@ -80,10 +89,16 @@ class LockActivity : Activity() {
 
         pinPanel = Ui.card(this).apply { visibility = View.GONE }
         val pin = Ui.pinInput(this)
+        pinField = pin
         pinMsg = Ui.text(this, "Wie lange soll ${Guard.deviceWord()} frei sein?", 15f, 0xDDFFFFFF.toInt())
-        pinPanel.addView(Ui.text(this, "Für Mama und Papa", 18f, bold = true))
+        pinHead = Ui.text(this, "Für Mama und Papa", 18f, bold = true)
+        pinPanel.addView(pinHead)
+        // PIN-Sperre nach einer falschen Eingabe: kein PIN-Feld, nur ein lieber Hinweis mit Countdown.
+        lockoutMsg = Ui.text(this, "", 16f, 0xEEFFFFFF.toInt()).apply { visibility = View.GONE }
+        pinPanel.addView(lockoutMsg)
         pinPanel.addView(pin)
-        pinPanel.addView(Ui.keyboardToggle(this, pin))
+        pinToggle = Ui.keyboardToggle(this, pin)
+        pinPanel.addView(pinToggle)
         pinPanel.addView(pinMsg)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for ((label, mins) in listOf("30 Min" to 30, "1 Std" to 60, "2 Std" to 120)) {
@@ -91,15 +106,22 @@ class LockActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = Ui.dpi(context, 3); marginEnd = Ui.dpi(context, 3) }
             })
         }
+        pinRow = row
         pinPanel.addView(row)
+        emergencyKey = Ui.button(this, "🗝  Notfall-Schlüssel (Master-PIN)", primary = false) {
+            masterMode = true; pinMsg.text = "Nur die Master-PIN hilft jetzt."; pinMsg.setTextColor(0xDDFFFFFF.toInt()); refreshPinPanel()
+        }.apply { visibility = View.GONE }
+        pinPanel.addView(emergencyKey)
         col.addView(pinPanel)
 
         rearm = Ui.button(this, "🛡️  Schutz wieder einschalten") { de.froehlichdienste.frohlock.android.Tamper.requestAdmin(this) }
             .apply { visibility = View.GONE }
         col.addView(rearm)
-        col.addView(Ui.button(this, "🔑  Eltern-PIN", primary = false) {
+        parentButton = Ui.button(this, "🔑  Eltern-PIN", primary = false) {
             pinPanel.visibility = if (pinPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        })
+            refreshPinPanel()
+        }
+        col.addView(parentButton)
         // Immer erlaubt: Telegram, Signal … (Liste kommt aus dem Admin). Im einfachen Modus nur mit
         // Nutzungsdaten-Erlaubnis – sonst könnte FrohLock sie nicht von anderen Apps unterscheiden.
         messengerRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -130,9 +152,17 @@ class LockActivity : Activity() {
 
     private fun showPinResult(r: de.froehlichdienste.frohlock.core.Enforcer.PinResult) {
         if (r.ok) {
+            masterMode = false
             pinMsg.setTextColor(Ui.GOOD)
             pinMsg.text = "Entsperrt ✓"
             GuardService.poke(this)
+            refresh()
+        } else if (r.lockout) {
+            masterMode = false
+            pinMsg.text = ""
+            GuardService.poke(this)
+            // Eltern sollen es gleich in ihrer App sehen: sofort abgleichen (Heartbeat mit pinLockout + Protokoll).
+            if (r.penaltyMinutes > 0) GuardService.syncNow(this)
             refresh()
         } else {
             pinMsg.text = if (r.remaining == 0) "Zu viele falsche Versuche heute – bitte die Master-PIN oder das Admin-Web nutzen."
@@ -207,17 +237,49 @@ class LockActivity : Activity() {
         }
     }
 
+    /** PIN-Bereich je nach PIN-Sperre umschalten (Countdown läuft wie die Auszeit). */
+    private fun refreshPinPanel() {
+        val e = Guard.enforcer
+        val lockedOut = e.pinLockedOut()
+        if (!lockedOut) masterMode = false
+        val showInput = !lockedOut || masterMode
+        val inputVis = if (showInput) View.VISIBLE else View.GONE
+        pinField.visibility = inputVis; pinToggle.visibility = inputVis; pinRow.visibility = inputVis
+        pinField.isEnabled = showInput
+        pinMsg.visibility = if (showInput || pinMsg.text.isNotEmpty()) View.VISIBLE else View.GONE
+        emergencyKey.visibility = if (lockedOut && !masterMode) View.VISIBLE else View.GONE
+        lockoutMsg.visibility = if (lockedOut) View.VISIBLE else View.GONE
+        parentButton.text = if (lockedOut) "🔒  Eltern-PIN macht Pause" else "🔑  Eltern-PIN"
+        if (lockedOut) {
+            pinHead.text = "Die PIN macht gerade Pause 🔒"
+            lockoutMsg.text = "Hier wurde eine falsche PIN eingetippt – das kann passieren. 💛\n" +
+                "Darum ist die PIN jetzt eine Weile gesperrt. Mama oder Papa können sie in ihrer App wieder freigeben.\n" +
+                "Sonst geht es von selbst weiter in: ${PenaltyPolicy.formatCountdown(e.penaltySeconds())}"
+        } else {
+            pinHead.text = "Für Mama und Papa"
+            if (pinMsg.text.isEmpty()) { pinMsg.setTextColor(0xDDFFFFFF.toInt()); pinMsg.text = "Wie lange soll ${Guard.deviceWord()} frei sein?" }
+        }
+    }
+
     private fun refresh() {
         if (isResumed) lastVisibleUptime = SystemClock.uptimeMillis()
         val e = Guard.enforcer
         val d = e.decide()
         if (!d.locked) { leave(); return }
+        refreshPinPanel()
         val word = Guard.deviceWord()
         val used = e.todayUsageMinutes()
         val segs = e.todaySegments()
         big.visibility = View.GONE; timeline.visibility = View.GONE; calc.visibility = View.GONE
         rearm.visibility = if (!DeviceOwner.isDeviceOwner(this) && !WeakGuard.isAdminActive(this)) View.VISIBLE else View.GONE
         when {
+            d.reason.startsWith(PenaltyPolicy.PIN_REASON_PREFIX) -> {
+                emoji.text = "🔒"
+                title.text = "Kleine Pause"
+                body.text = "Hoppla – das war nicht die richtige PIN. Das ist nicht schlimm, " +
+                    "aber jetzt macht ${word} eine Pause. Mama oder Papa können sie in ihrer App aufheben. 💛"
+                big.text = PenaltyPolicy.formatCountdown(e.penaltySeconds()); big.visibility = View.VISIBLE
+            }
             PenaltyPolicy.isPenaltyReason(d.reason) -> {
                 emoji.text = "⏳"
                 title.text = "Kurze Auszeit"

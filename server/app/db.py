@@ -103,6 +103,18 @@ CREATE TABLE IF NOT EXISTS deleted_devices (
     knock_last INTEGER DEFAULT 0,
     knock_count INTEGER DEFAULT 0
 );
+
+-- Anmeldeversuche (PIN-Eingaben, 14.12.2026): aus den PIN-Zeilen des Geräte-Protokolls (Heartbeat), dauerhaft.
+-- result: richtig | falsch | abgelehnt | master. Nie die eingetippten Ziffern.
+CREATE TABLE IF NOT EXISTS pin_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    UNIQUE(device_id, ts, detail)
+);
+CREATE INDEX IF NOT EXISTS idx_pin_attempts_device_ts ON pin_attempts(device_id, ts);
 """
 
 # Leichte Migrationen für bestehende DBs.
@@ -143,6 +155,8 @@ MIGRATIONS = [
     # Offene „Sofort sperren"-Sperre der Eltern: Tag (yyyy-MM-dd, Berlin), an dem sie gesetzt wurde.
     # Leer/NULL = keine offene Eltern-Sofortsperre. Der Server beendet sie mit dem nächsten Tag (alte Apps).
     "ALTER TABLE devices ADD COLUMN parent_lock_day TEXT",
+    # PIN-Sperre nach falscher Eltern-PIN (Windows 0.34.0, 14.12.2026): vom Gerät gemeldet (Heartbeat „pinLockout“).
+    "ALTER TABLE devices ADD COLUMN pin_lockout INTEGER DEFAULT 0",
 ]
 
 

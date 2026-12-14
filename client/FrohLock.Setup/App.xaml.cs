@@ -26,13 +26,16 @@ public partial class App : Application
         {
             var dlg = new PinPromptWindow("FrohLock ist bereits eingerichtet. Zum Ändern bitte den Eltern-PIN eingeben:");
             bool? ok = dlg.ShowDialog();
-            if (ok == true && VerifyPinStatic(dlg.Pin, existing))
+            // Jeder Versuch wird protokolliert (über den Dienst; falsche PIN löst dort die PIN-Sperre aus).
+            var check = ok == true ? GatePin.Check(dlg.Pin, existing, Core.Schedule.PinLockoutPolicy.PlaceSetup) : null;
+            if (check is { Allowed: true })
             {
                 new MainWindow().Show();
             }
             else
             {
                 MessageBox.Show(
+                    (check is not null && check.Message.Length > 0 ? check.Message + "\n\n" : "") +
                     "FrohLock ist bereits eingerichtet. Einstellungen und Deinstallation sind nur mit dem Eltern-PIN möglich.",
                     "FrohLock", MessageBoxButton.OK, MessageBoxImage.Information);
                 Shutdown();

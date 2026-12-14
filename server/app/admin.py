@@ -10,7 +10,7 @@ from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from . import android, configbuilder, db, shared, trash
+from . import android, configbuilder, db, pinlog, shared, trash
 from .config import settings
 from .security import pin_hash, verify_password
 from .signing import sign_command
@@ -141,6 +141,25 @@ def _penalty_status(dev) -> dict:
             "active": secs > 0 or pending > 0}
 
 
+CLEAR_TIMEOUT_TYPE = 8  # CMD["clearTimeout"]
+
+
+def _pin_lockout_status(dev) -> dict:
+    """PIN-Sperre nach falscher Eingabe (vom Gerät gemeldet) + ob „Aufheben“ schon unterwegs ist."""
+    keys = dev.keys()
+    active = bool(dev["pin_lockout"]) if "pin_lockout" in keys and dev["pin_lockout"] is not None else False
+    if not active:
+        return {"active": False}
+    secs = int(dev["penalty_seconds"] or 0) if "penalty_seconds" in keys else 0
+    now = int(time.time())
+    pending = db.query_one(
+        """SELECT COUNT(*) AS n FROM commands WHERE device_id=? AND type IN (?, 0) AND acked=0
+               AND (expires_at IS NULL OR expires_at=0 OR expires_at>?)""",
+        (dev["id"], CLEAR_TIMEOUT_TYPE, now))["n"]
+    return {"active": True, "left": _fmt_minutes(max(1, (secs + 59) // 60)) if secs > 0 else "",
+            "clearing": pending > 0}
+
+
 def _timeline(segments: list, minutes: int, budget: int, now_minute: int | None) -> dict:
     """Baut die Zeitleiste „von wann bis wann" – dieselbe Logik wie auf dem Sperrbildschirm."""
     segs = []
@@ -243,6 +262,7 @@ def dashboard(request: Request):
         "request": request, "devices": devices, "codes": codes, "now": now, "shared_by_dev": shared_by_dev,
         "exempt_by_dev": exempt_by_dev, "knocking": trash.knocking(now), "deleted": trash.all_deleted(),
         "penalties": penalties, "timeout_minutes": TIMEOUT_MINUTES, "lock_states": lock_states,
+        "pin_lockouts": {d["id"]: _pin_lockout_status(d) for d in devices},
         "flash": request.query_params.get("ok", ""),
     })
 
@@ -426,6 +446,9 @@ def device_detail(request: Request, device_id: str):
         "timeline": timeline,
         "gap_alerts": gap_alerts,
         "penalty": _penalty_status(dev), "timeout_minutes": TIMEOUT_MINUTES,
+        "pin_lockout": _pin_lockout_status(dev),
+        "pin_attempts": pinlog.recent(device_id, 50),
+        "pin_penalty_minutes": configbuilder.pin_penalty_minutes(draft),
         "flash": request.query_params.get("ok", ""),
         "usage_today": dev["usage_today"] if "usage_today" in dev.keys() else 0,
     })
@@ -505,6 +528,9 @@ async def set_settings(request: Request, device_id: str):
         "maxTrustedTimeStalenessMinutes": _int("max_stale", 720),
         "dailyBudgetMinutes": _int("daily_budget", 0),
         "dailyBudgetByWeekday": weekday,
+        # PIN-Sperre nach falscher PIN (min, 0 = aus); leeres Feld = Standard 120.
+        "pinPenaltyMinutes": min(configbuilder.MAX_PIN_PENALTY_MINUTES,
+                                 _int("pin_penalty", configbuilder.DEFAULT_PIN_PENALTY_MINUTES)),
     })
     configbuilder.save_draft(device_id, draft)
     child = shared.child_of(device_id)
@@ -549,7 +575,7 @@ def send_message(request: Request, device_id: str, title: str = Form(""), text: 
 
 @router.post("/admin/devices/{device_id}/command")
 def enqueue_command(request: Request, device_id: str,
-                    kind: str = Form(...), minutes: int = Form(60), back: str = Form("")):
+                    kind: str = Form(...), minutes: int = Form(60), back: str = Form(""), what: str = Form("")):
     if not _is_admin(request):
         return RedirectResponse("/login", status_code=303)
     kind_map = {"unlock": "unlock", "lock": "lock", "update": "update",
@@ -581,6 +607,8 @@ def enqueue_command(request: Request, device_id: str,
                 c.execute("UPDATE devices SET parent_lock_day=NULL WHERE id=?", (device_id,))
         db.audit(request.session["admin_user"], f"cmd:{ctype}", device_id, f"{minutes} min" if ctype == "timeout" else "")
         flash = {"timeout": "auszeit", "clearTimeout": "aufgehoben"}.get(ctype, "")
+        if ctype == "clearTimeout" and what == "pin":
+            flash = "pinfrei"
     target = "/admin" if back == "dashboard" else f"/admin/devices/{device_id}"
     return RedirectResponse(target + (f"?ok={flash}" if flash else ""), status_code=303)
 

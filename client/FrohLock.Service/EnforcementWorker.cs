@@ -229,7 +229,9 @@ public sealed class EnforcementWorker : BackgroundService
         }
 
         var pollCtx = GetPollContext();
-        if (pollCtx is not null && (now - _lastServerPollUtc) > TimeSpan.FromSeconds(pollCtx.PollSeconds))
+        // Falsche PIN / PIN-Sperre beendet: Status sofort melden (Eltern sehen es gleich im Admin), sonst im Poll-Takt.
+        bool pushNow = _controller.TakeStatusPushRequest();
+        if (pollCtx is not null && (pushNow || (now - _lastServerPollUtc) > TimeSpan.FromSeconds(pollCtx.PollSeconds)))
         {
             _lastServerPollUtc = now;
             await PollServerAsync(pollCtx, ct).ConfigureAwait(false);

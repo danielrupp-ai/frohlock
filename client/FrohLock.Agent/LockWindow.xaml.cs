@@ -34,6 +34,9 @@ public partial class LockWindow : Window
     private DateTime _penaltyBaseAtUtc;   // wann gemeldet (für einen flüssigen Sekunden-Countdown)
     private int _penaltyTotalMinutes;
     private string _budgetLimitText = "Bildschirmzeit";
+    private bool _pinLockout;             // PIN-Sperre nach falscher PIN (ab 0.34.0)
+    private int _pinPenaltyMinutes = PinLockoutPolicy.DefaultPenaltyMinutes;
+    private bool _emergencyKeyOpen;       // „Notfall-Schlüssel“ angetippt: PIN-Feld für die Master-PIN sichtbar
     private readonly UsageTimelineView _usageView = new();
 
     // Liebe, ruhige Nachrichten (rotieren).
@@ -70,6 +73,15 @@ public partial class LockWindow : Window
         "Bei einem Notfall darfst du IMMER kommen: wenn jemand verletzt ist, etwas kaputt geht oder du Angst hast. 🤗",
         "Beim nächsten Mal kurz überlegen: Ist es ein Notfall? Wenn nicht, einfach ein bisschen warten. ⏳",
         "Gleich geht's weiter. Vielleicht magst du solange etwas malen, lesen oder spielen? 🎨📖",
+    };
+
+    // PIN-Sperre nach falscher PIN: liebevoll, nicht vorwurfsvoll.
+    private static readonly string[] PinLockoutMessages =
+    {
+        "Das ist nicht schlimm – wir haben dich lieb! 💛",
+        "Die PIN ist nur für Mama und Papa. Frag sie einfach, wenn du etwas brauchst. 🤗",
+        "Vielleicht magst du solange etwas malen, lesen oder draußen spielen? 🎨📖🌳",
+        "Die Uhr läuft, solange du diesen Bildschirm siehst. Dann geht es weiter. ⏳",
     };
 
     private static readonly string[] PenaltyBypassMessages =
@@ -161,6 +173,12 @@ public partial class LockWindow : Window
         }
         _penaltyTotalMinutes = totalMinutes > 0 ? totalMinutes : (int)Math.Ceiling(secondsRemaining / 60.0);
         int minutes = _penaltyTotalMinutes;
+        if (_pinLockout)
+        {
+            PenaltyInfoText.Text = PinLockoutPolicy.ChildText(_pinPenaltyMinutes);
+            UpdateCountdown();
+            return;
+        }
         string why = "Mama oder Papa waren gerade beschäftigt, und es war zum Glück kein Notfall.\n"
                      + "Wir haben ausgemacht: Stören nur, wenn es wirklich wichtig ist. "
                      + $"Darum macht der Laptop jetzt {minutes} Minuten Pause. 💛";
@@ -170,6 +188,38 @@ public partial class LockWindow : Window
                 : $"\n(Das war jetzt {count}-mal – darum werden die Zeiten zusammengezählt.)";
         PenaltyInfoText.Text = why;
         UpdateCountdown();
+    }
+
+    /// <summary>
+    /// PIN-Sperre vom Dienst: PIN-Feld zu, kindgerechter Text. Die Master-PIN bleibt über „Notfall-Schlüssel“ erreichbar.
+    /// </summary>
+    public void SetPinLockout(bool lockout, int penaltyMinutes)
+    {
+        if (penaltyMinutes > 0) _pinPenaltyMinutes = penaltyMinutes;
+        bool changed = lockout != _pinLockout;
+        _pinLockout = lockout;
+        if (!lockout) _emergencyKeyOpen = false;
+        bool pinVisible = !lockout || _emergencyKeyOpen;
+        PinBox.Visibility = pinVisible ? Visibility.Visible : Visibility.Collapsed;
+        UnlockButton.Visibility = pinVisible ? Visibility.Visible : Visibility.Collapsed;
+        PinLockedText.Visibility = lockout ? Visibility.Visible : Visibility.Collapsed;
+        EmergencyKeyText.Visibility = lockout && !_emergencyKeyOpen ? Visibility.Visible : Visibility.Collapsed;
+        if (changed)
+        {
+            if (!lockout && FeedbackText.Text.Length > 0) FeedbackText.Text = "";
+            UpdateHeading();
+            _msgIndex = -1;
+            RotateMessage();
+        }
+    }
+
+    private void EmergencyKey_Click(object sender, MouseButtonEventArgs e)
+    {
+        _emergencyKeyOpen = true;
+        SetPinLockout(_pinLockout, 0);
+        FeedbackText.Foreground = System.Windows.Media.Brushes.MistyRose;
+        FeedbackText.Text = "Nur der Notfall-Schlüssel der Eltern funktioniert gerade.";
+        try { PinBox.Focus(); } catch { }
     }
 
     private void UpdateCountdown()
@@ -219,7 +269,12 @@ public partial class LockWindow : Window
         if (!_budgetMode) UsageHost.Visibility = Visibility.Collapsed;
         PenaltyPanel.Visibility = _penaltyMode ? Visibility.Visible : Visibility.Collapsed;
 
-        if (_penaltyMode)
+        if (_penaltyMode && _pinLockout)
+        {
+            HeadingText.Text = "Kleine Pause";
+            BigEmoji.Text = "🔑";
+        }
+        else if (_penaltyMode)
         {
             HeadingText.Text = "Kurze Auszeit";
             BigEmoji.Text = "⏸️";
@@ -246,7 +301,8 @@ public partial class LockWindow : Window
 
     private void RotateMessage()
     {
-        var pool = _penaltyMode ? PenaltyMessages
+        var pool = _penaltyMode && _pinLockout ? PinLockoutMessages
+            : _penaltyMode ? PenaltyMessages
             : _budgetMode ? BudgetMessages : (IsNight() ? NightMessages : DayMessages);
         _msgIndex = (_msgIndex + 1) % pool.Length;
         FriendlyText.Text = pool[_msgIndex].Replace("{L}", _budgetLimitText);
@@ -426,6 +482,17 @@ public partial class LockWindow : Window
             {
                 FeedbackText.Foreground = System.Windows.Media.Brushes.LightGreen;
                 FeedbackText.Text = "Entsperrt. 🌈";
+            }
+            else if (reply is not null && reply.PinLockout
+                     && reply.PinOutcome is nameof(PinAttemptResult.Wrong) or nameof(PinAttemptResult.RejectedLockout))
+            {
+                // Falsche PIN -> PIN-Sperre (oder schon gesperrt): sofort umschalten, nicht erst beim nächsten Status.
+                FeedbackText.Foreground = System.Windows.Media.Brushes.MistyRose;
+                FeedbackText.Text = reply.PinOutcome == nameof(PinAttemptResult.Wrong)
+                    ? $"Die PIN war leider falsch. Der Laptop macht jetzt {PinLockoutPolicy.FormatMinutes(reply.PinPenaltyMinutes > 0 ? reply.PinPenaltyMinutes : _pinPenaltyMinutes)} Pause. 💛"
+                    : "Die PIN-Eingabe macht gerade Pause. Nur Mama oder Papa können über ihre App freigeben. 💛";
+                _emergencyKeyOpen = false;
+                SetPinLockout(true, reply.PinPenaltyMinutes);
             }
             else
             {

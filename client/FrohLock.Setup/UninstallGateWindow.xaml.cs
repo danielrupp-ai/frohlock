@@ -42,14 +42,15 @@ public partial class UninstallGateWindow : Window
 
     private void Confirm_Click(object sender, RoutedEventArgs e)
     {
-        if (App.VerifyPinStatic(PinBox.Password, _config))
+        var check = GatePin.Check(PinBox.Password, _config, Core.Schedule.PinLockoutPolicy.PlaceUninstall);
+        if (check.Allowed)
         {
             Allowed = true;
             DialogResult = true;
         }
         else
         {
-            ErrText.Text = "Falscher PIN. Nur Eltern können FrohLock entfernen.";
+            ErrText.Text = check.Message.Length > 0 ? check.Message : "Falscher PIN. Nur Eltern können FrohLock entfernen.";
             PinBox.Clear();
             PinBox.Focus();
         }

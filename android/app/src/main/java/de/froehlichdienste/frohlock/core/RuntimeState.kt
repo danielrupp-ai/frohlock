@@ -19,6 +19,11 @@ class RuntimeState {
     var forcedLockDay = ""
     var pinFailuresToday = 0
     var pinFailureDay = ""
+    /**
+     * Nach EINER falschen Eltern-PIN: PIN gesperrt (auch die richtige), bis die Auszeit abgelaufen ist oder
+     * die Eltern-App sie aufhebt (Fern-Entsperren / Auszeit aufheben) – oder per Master-PIN.
+     */
+    var pinLockout = false
 
     var usageDay = ""
     var usageSecondsToday = 0L
@@ -148,6 +153,7 @@ class RuntimeState {
         .put("forcedLockDay", forcedLockDay)
         .put("pinFailuresToday", pinFailuresToday)
         .put("pinFailureDay", pinFailureDay)
+        .put("pinLockout", pinLockout)
         .put("usageDay", usageDay)
         .put("usageSecondsToday", usageSecondsToday)
         .put("usageSegmentsToday", JSONArray().also { a -> usageSegmentsToday.forEach { a.put(it.toJson()) } })
@@ -183,6 +189,7 @@ class RuntimeState {
             forcedLockDay = o.optString("forcedLockDay", "")
             pinFailuresToday = o.optInt("pinFailuresToday")
             pinFailureDay = o.optString("pinFailureDay", "")
+            pinLockout = o.optBoolean("pinLockout")
             usageDay = o.optString("usageDay", "")
             usageSecondsToday = o.optLong("usageSecondsToday")
             o.optJSONArray("usageSegmentsToday")?.let { a ->

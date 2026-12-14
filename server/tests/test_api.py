@@ -1206,3 +1206,105 @@ def test_shared_timeline_shows_device(client):
     assert "alle Geräte zusammen" in page
     assert "K handy · 🕐 16:13 – 17:30" in page and "Laptop K · 🕐 18:00 – 18:20" in page
     assert "1 Std 34 Min" in page  # 74 + 20
+
+
+# ---------- PIN-Sperre + Anmeldeversuche (Daniel 14.12.2026) ----------
+
+def test_pin_penalty_minutes_in_config_and_admin_settings(client):
+    """Signiertes Feld „pinPenaltyMinutes“: Standard 120, im Admin einstellbar (0 = aus), bleibt bei erneuter Einrichtung."""
+    import json
+    with open(PUB_PATH, "rb") as fh:
+        pub = load_pem_public_key(fh.read())
+    _admin_login(client)
+    did, auth = _pair(client, "PIN-Laptop")
+
+    def cfg():
+        env = client.get(f"/devices/{did}/config?have=0", headers=auth).json()
+        return json.loads(_verify(pub, env["payloadBase64"], env["signatureBase64"]))
+
+    assert cfg()["pinPenaltyMinutes"] == 120          # fehlt im Entwurf -> Standard
+    page = client.get(f"/admin/devices/{did}").text
+    assert "Strafe bei falscher PIN (min, 0 = aus)" in page and 'name="pin_penalty"' in page
+
+    base = {"daily_budget": "60", "unlock_grace": "60", "max_stale": "720"}
+    client.post(f"/admin/devices/{did}/settings", data={**base, "pin_penalty": "0"})
+    assert cfg()["pinPenaltyMinutes"] == 0
+    client.post(f"/admin/devices/{did}/settings", data={**base, "pin_penalty": "45"})
+    assert cfg()["pinPenaltyMinutes"] == 45
+    client.post(f"/admin/devices/{did}/settings", data={**base, "pin_penalty": "99999"})
+    assert cfg()["pinPenaltyMinutes"] == 24 * 60       # gedeckelt
+    client.post(f"/admin/devices/{did}/settings", data={**base, "pin_penalty": ""})
+    assert cfg()["pinPenaltyMinutes"] == 120           # leer -> Standard
+    client.post(f"/admin/devices/{did}/settings", data={**base, "pin_penalty": "30"})
+
+    # Erneute Einrichtung am Laptop (Setup schickt das Feld nicht) setzt den Admin-Wert nicht zurück.
+    client.post(f"/devices/{did}/config-draft", headers=auth,
+                json={"windows": [], "pinHash": "eA==", "pinSalt": "eA==", "dailyBudgetMinutes": 60})
+    assert cfg()["pinPenaltyMinutes"] == 30
+
+
+def test_pinlog_parse_only_pin_attempts():
+    from app import pinlog
+    audit = "\n".join([
+        "2026-12-14T09:15:02.1234567Z\tPIN\tFalsch (#1) – 2 Stunden gesperrt, früher nur über die Eltern-App",
+        "2026-12-14T09:15:30.0000000Z\tAUSZEIT\t+120 min (falsche PIN) – offen jetzt 120:00",
+        "2026-12-14T09:16:00.5Z\tPIN\tAbgelehnt: gesperrt nach falscher PIN – nur Eltern-App",
+        "2026-12-14T09:17:00Z\tPIN\tKorrekt – entsperrt bis 2026-12-14T10:17:00.0000000Z (Ort: Einrichtung)",
+        "2026-12-14T09:18:00Z\tPIN\tMASTER-PIN akzeptiert – 8 h entsperrt",
+        "2026-12-14T09:19:00Z\tPIN\tPIN-Sperre beendet – Eltern-PIN gilt wieder",   # kein Versuch
+        "kaputt\tPIN\tFalsch (#9)",                                                  # ungültige Zeit
+        "2026-12-14T09:20:00Z PIN Falsch",                                            # kein Tab-Format
+        "",
+    ])
+    rows = pinlog.parse(audit)
+    assert [r[1] for r in rows] == ["falsch", "abgelehnt", "richtig", "master"]
+    assert rows[0][0] == 1797239702   # 2026-12-14 09:15:02 UTC
+    assert pinlog.place_of(rows[2][2]) == "Einrichtung"
+    assert pinlog.place_of(rows[0][2]) == "Sperrbildschirm"
+
+
+def test_pin_attempts_saved_from_heartbeat_and_lockout_shown(client):
+    import app.db as dbmod
+    _admin_login(client)
+    did, auth = _pair(client, "Laptop Kind")
+    lines = "\n".join([
+        "2026-12-14T09:15:02.1234567Z\tPIN\tFalsch (#1) – 2 Stunden gesperrt, früher nur über die Eltern-App",
+        "2026-12-14T09:15:02.2000000Z\tAUSZEIT\t+120 min (falsche PIN) – offen jetzt 120:00",
+        "2026-12-14T09:16:40.0000000Z\tPIN\tAbgelehnt: gesperrt nach falscher PIN – nur Eltern-App (Ort: Deinstallation)",
+    ])
+    hb = {"deviceId": did, "appVersion": "0.34.0.0", "usageDay": "2026-12-14", "currentlyLocked": True,
+          "lockReason": "Auszeit nach falscher PIN: noch 119:00", "penaltySecondsRemaining": 7140,
+          "penaltyCount": 1, "pinLockout": True, "recentAudit": lines}
+    for _ in range(2):   # gleicher Ausschnitt zweimal -> keine Doppelten
+        assert client.post(f"/devices/{did}/heartbeat", headers=auth, json=hb).status_code == 200
+    rows = dbmod.query("SELECT result, detail FROM pin_attempts WHERE device_id=? ORDER BY ts", (did,))
+    assert [r["result"] for r in rows] == ["falsch", "abgelehnt"]
+    assert all("Ziffern" not in r["detail"] for r in rows)
+    assert dbmod.query_one("SELECT pin_lockout FROM devices WHERE id=?", (did,))["pin_lockout"] == 1
+
+    page = client.get(f"/admin/devices/{did}").text
+    assert "🔑 Anmeldeversuche" in page
+    assert "14.12.2026 10:15:02" in page          # Europe/Berlin (UTC+1)
+    assert "✗ falsch" in page and "⛔ abgelehnt" in page and "Deinstallation" in page
+    assert "PIN gesperrt nach falscher Eingabe – noch 1 Std 59 Min" in page
+    assert "PIN-Sperre aufheben" in page
+    assert "PIN gesperrt nach falscher Eingabe" in client.get("/admin").text
+
+    # Aufheben nutzt den Auszeit-aufheben-Befehl; bis das Gerät ihn abholt: „unterwegs“.
+    r = client.post(f"/admin/devices/{did}/command", data={"kind": "cleartimeout", "what": "pin"}, follow_redirects=False)
+    assert "ok=pinfrei" in r.headers["location"]
+    assert dbmod.query_one("SELECT COUNT(*) AS n FROM commands WHERE device_id=? AND type=8 AND acked=0", (did,))["n"] == 1
+    page = client.get(f"/admin/devices/{did}?ok=pinfrei").text
+    assert "Freigabe ist unterwegs" in page and "PIN-Sperre wird aufgehoben" in page
+
+    # Gerät meldet: frei. Hinweis weg, Versuche bleiben (auch wenn sie aus dem Protokoll-Ausschnitt rollen).
+    hb2 = {**hb, "currentlyLocked": False, "pinLockout": False, "penaltySecondsRemaining": 0, "recentAudit": ""}
+    client.post(f"/devices/{did}/heartbeat", headers=auth, json=hb2)
+    page = client.get(f"/admin/devices/{did}").text
+    assert "PIN gesperrt nach falscher Eingabe" not in page
+    assert "✗ falsch" in page
+
+    # Alte Clients ohne Feld: pin_lockout bleibt 0, Heartbeat klappt.
+    hb3 = {k: v for k, v in hb.items() if k != "pinLockout"}
+    assert client.post(f"/devices/{did}/heartbeat", headers=auth, json=hb3).status_code == 200
+    assert dbmod.query_one("SELECT pin_lockout FROM devices WHERE id=?", (did,))["pin_lockout"] == 0

@@ -105,10 +105,14 @@ object SharedBudget {
 object PenaltyPolicy {
     const val REASON_PREFIX = "Auszeit"
 
-    fun apply(base: Decision, penaltySecondsRemaining: Long): Decision {
+    /** Auszeit nach falscher Eltern-PIN – beginnt ebenfalls mit „Auszeit“ (Server/Admin erkennen sie wie jede Auszeit). */
+    const val PIN_REASON_PREFIX = "Auszeit (falsche PIN)"
+
+    fun apply(base: Decision, penaltySecondsRemaining: Long, pinLockout: Boolean = false): Decision {
         if (base.locked) return base
         if (penaltySecondsRemaining <= 0) return base
-        return Decision.locked("$REASON_PREFIX: noch ${formatCountdown(penaltySecondsRemaining)}")
+        val prefix = if (pinLockout) PIN_REASON_PREFIX else REASON_PREFIX
+        return Decision.locked("$prefix: noch ${formatCountdown(penaltySecondsRemaining)}")
     }
 
     /** Countdown läuft nur, wenn das Kind die Auszeit wirklich vor sich sieht. */

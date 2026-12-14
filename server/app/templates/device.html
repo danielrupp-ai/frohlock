@@ -17,6 +17,21 @@
     {% if dev["trusted_time_age"] is not none %} · Zeit-Alter {{ dev["trusted_time_age"] }} s{% endif %}
   </p>
   {% if dev["lock_reason"] %}<p class="muted">Grund: {{ dev["lock_reason"] }}</p>{% endif %}
+  {% if pin_lockout.active %}
+  <div style="border:2px solid #ff5252;background:#4a1620;border-radius:10px;padding:10px 14px;margin:10px 0 0">
+    <b style="color:#ff8a80">🔑 PIN gesperrt nach falscher Eingabe{% if pin_lockout.left %} – noch {{ pin_lockout.left }}{% endif %}</b><br>
+    <span class="muted">Am Gerät wurde eine falsche Eltern-PIN eingegeben. Darum ist es gesperrt, und es nimmt im Moment
+      auch die richtige PIN nicht an. Die Wartezeit läuft nur, solange das Gerät an ist und der Sperrbildschirm zu sehen ist.
+      Früher freigeben geht nur hier (oder mit dem Notfall-PIN).</span>
+    {% if pin_lockout.clearing %}<br><span style="color:#ffab40">⏳ Freigabe ist unterwegs – sie greift, sobald sich das Gerät meldet.</span>
+    {% else %}
+    <form method="post" action="/admin/devices/{{ dev['id'] }}/command" style="margin:8px 0 0">
+      <input type="hidden" name="kind" value="cleartimeout"><input type="hidden" name="what" value="pin">
+      <button type="submit">PIN-Sperre aufheben (Gerät wieder frei)</button>
+    </form>
+    {% endif %}
+  </div>
+  {% endif %}
   {% set aa = dev["agent_age"] if "agent_age" in dev.keys() else -1 %}
   {% if is_ios %}
   <p class="muted">Bildschirmzeit-Erlaubnis:
@@ -88,6 +103,24 @@
   <p class="muted" style="margin:10px 0 0">Das Kind sieht liebevoll erklärt: „Mama oder Papa waren gerade beschäftigt, und es war zum Glück kein Notfall … Darum macht der Laptop jetzt 15 Minuten Pause. 💛" mit Countdown.
     Die Zeit läuft nur, solange der Laptop an ist und der Bildschirm sichtbar ist – Zuklappen hält sie an.
     Mehrere Auszeiten addieren sich. Eltern-PIN oder „Entsperren" beenden sie ebenfalls.</p>
+</div>
+
+<div class="card" id="anmeldeversuche">
+  <h2>🔑 Anmeldeversuche</h2>
+  <p class="muted" style="margin:0 0 10px">Jede PIN-Eingabe am Gerät – am Sperrbildschirm, beim erneuten Einrichten und beim Deinstallieren.
+    Die eingetippten Ziffern werden nie gespeichert. „abgelehnt“ heißt: das Gerät war nach einer falschen PIN gesperrt und hat die Eingabe nicht geprüft.
+    Uhrzeit: deutsche Zeit. Es zählen nur Meldungen, die das Gerät geschickt hat (Windows ab 0.34.0 vollständig).</p>
+  {% if pin_attempts %}
+  <div style="max-height:320px;overflow:auto">
+  <table>
+    <tr><th style="width:150px">Wann</th><th style="width:130px">Ergebnis</th><th style="width:130px">Wo</th><th>Was das Gerät meldet</th></tr>
+    {% for a in pin_attempts %}
+    <tr><td class="muted">{{ a.when }}</td><td style="color:{{ a.color }};font-weight:600">{{ a.label }}</td>
+      <td class="muted">{{ a.place }}</td><td class="muted">{{ a.detail }}</td></tr>
+    {% endfor %}
+  </table>
+  </div>
+  {% else %}<p class="muted">Noch keine PIN-Eingaben gemeldet.</p>{% endif %}
 </div>
 
 {% if is_android %}
@@ -460,7 +493,12 @@
           <input name="unlock_grace" type="number" value="{{ draft.get('unlockGraceMinutes', 60) }}" style="width:80px"></label>
         <label class="muted">Max. Zeit-Alter (min)
           <input name="max_stale" type="number" value="{{ draft.get('maxTrustedTimeStalenessMinutes', 720) }}" style="width:90px"></label>
+        <label class="muted">Strafe bei falscher PIN (min, 0 = aus)
+          <input name="pin_penalty" type="number" min="0" max="1440" value="{{ pin_penalty_minutes }}" style="width:80px"></label>
       </div>
+      <p class="muted" style="margin:6px 0 0">Strafe bei falscher PIN: Gibt jemand am Gerät <b>einmal</b> eine falsche Eltern-PIN ein, ist das Gerät
+        sofort so lange gesperrt (Standard 120 = 2 Stunden) und nimmt in der Zeit auch die richtige PIN nicht an. Früher freigeben können nur Sie
+        hier („PIN-Sperre aufheben“ oder „Entsperren“). 0 schaltet das aus – dann gibt es wie früher mehrere Versuche.</p>
       <p class="muted" style="margin:6px 0 0">Beispiel: 120 = max. 2 Stunden Gesamtnutzung pro Tag (zusätzlich zu den Sperrzeiten).</p>
       <div style="margin-top:12px">
         <div class="muted" style="margin-bottom:6px">Abweichendes Limit je Wochentag (min, 0 = Standard oben):</div>

@@ -67,7 +67,7 @@ class CoreTests {
     @Test fun forcedLockPenaltyAndPinFlow() {
         val clock = FakeClock(LocalDateTime.of(2026, 11, 2, 15, 0))
         val (h, s) = PinHasher.hash("2468", 1000)
-        val c = cfg().copy(pinHash = h, pinSalt = s)
+        val c = cfg().copy(pinHash = h, pinSalt = s, pinPenaltyMinutes = 0)   // altes Verhalten: keine PIN-Strafe
         val en = Enforcer(clock, MemAudit(), RuntimeState(), {})
         en.setConfig(c)
         assertFalse(en.decide().locked)
@@ -259,9 +259,125 @@ class CoreTests {
         val clock = FakeClock(LocalDateTime.of(2026, 11, 2, 15, 0))
         val (h, s) = PinHasher.hash("2468", 1000)
         val en = Enforcer(clock, MemAudit(), RuntimeState(), {})
-        en.setConfig(cfg().copy(pinHash = h, pinSalt = s))
+        en.setConfig(cfg().copy(pinHash = h, pinSalt = s, pinPenaltyMinutes = 0))
         repeat(8) { assertFalse(en.checkPin("0000").ok) }
         assertFalse("nach 8 Fehlversuchen auch richtige PIN gesperrt", en.checkPin("2468").ok)
+    }
+
+    // ---------- Strafe bei EINER falschen Eltern-PIN (14.12.2026) ----------
+
+    private fun pinEnforcer(clock: FakeClock, st: RuntimeState, audit: MemAudit, penalty: Int = 120,
+                            windows: List<ScheduleWindow> = emptyList()): Enforcer {
+        val (h, s) = PinHasher.hash("2468", 1000)
+        return Enforcer(clock, audit, st, {}, isMaster = { it == "MASTER-TEST" }).also {
+            it.setConfig(cfg(windows).copy(pinHash = h, pinSalt = s, pinPenaltyMinutes = penalty))
+        }
+    }
+
+    @Test fun pinPenaltyDefaultsTo120AndZeroDisables() {
+        val base = JSONObject().put("pinHash", "x")
+        assertEquals(120, LockConfig.fromJson(base).pinPenaltyMinutes)
+        assertEquals(0, LockConfig.fromJson(JSONObject().put("pinPenaltyMinutes", 0)).pinPenaltyMinutes)
+        assertEquals(45, LockConfig.fromJson(JSONObject().put("pinPenaltyMinutes", 45)).pinPenaltyMinutes)
+        assertEquals(120, LockConfig.fromJson(JSONObject().put("pinPenaltyMinutes", JSONObject.NULL)).pinPenaltyMinutes)
+    }
+
+    @Test fun oneWrongPinLocksWithPenaltyAndRejectsCorrectPin() {
+        val clock = FakeClock(LocalDateTime.of(2026, 11, 2, 15, 0))
+        val st = RuntimeState(); val audit = MemAudit()
+        val en = pinEnforcer(clock, st, audit)
+        assertFalse(en.decide().locked)
+
+        val r = en.submitPin("1111")
+        assertFalse(r.ok); assertTrue(r.lockout); assertEquals(120, r.penaltyMinutes)
+        assertTrue(en.pinLockedOut()); assertTrue(st.pinLockout)
+        assertEquals(120 * 60L, en.penaltySeconds())
+        val d = en.decide()
+        assertTrue(d.locked); assertTrue(d.reason.startsWith(PenaltyPolicy.PIN_REASON_PREFIX))
+        assertTrue("bleibt als Auszeit erkennbar", PenaltyPolicy.isPenaltyReason(d.reason))
+        assertTrue(audit.lines.contains("PIN\tFalsch – Strafe 120 min, PIN gesperrt"))
+        assertFalse("nie eingetippte Ziffern loggen", audit.lines.any { "1111" in it || "2468" in it })
+
+        // Auch die richtige PIN wird jetzt abgelehnt – ohne neue Strafe.
+        val again = en.submitPin("2468")
+        assertFalse(again.ok); assertTrue(again.lockout); assertEquals(0, again.penaltyMinutes)
+        assertFalse(en.checkPin("2468").ok)
+        assertEquals(120 * 60L, en.penaltySeconds())
+        assertTrue(en.decide().locked)
+        assertEquals(2, audit.lines.count { it == "PIN\tAbgelehnt: gesperrt nach falscher PIN – nur Eltern-App" })
+
+        // Heartbeat meldet die Sperre; Zustand überlebt Neustart.
+        assertTrue(en.buildStatus("t", true, 0).getBoolean("pinLockout"))
+        assertTrue(RuntimeState.fromJson(st.toJson()).pinLockout)
+    }
+
+    @Test fun pinLockoutEndsWhenPenaltyRunsOut() {
+        val clock = FakeClock(LocalDateTime.of(2026, 11, 2, 15, 0))
+        val st = RuntimeState(); val audit = MemAudit()
+        val en = pinEnforcer(clock, st, audit, penalty = 10)
+        assertFalse(en.checkPin("0000").ok)
+        en.tickPenalty(300, screenOn = false)          // Bildschirm aus: steht
+        assertEquals(600L, en.penaltySeconds())
+        en.tickPenalty(599, screenOn = true)
+        assertTrue(en.pinLockedOut())
+        en.tickPenalty(1, screenOn = true)
+        assertFalse(en.pinLockedOut()); assertFalse(st.pinLockout)
+        assertFalse(en.decide().locked)
+        assertFalse(en.buildStatus("t", true, 0).getBoolean("pinLockout"))
+        val ok = en.submitPin("2468")
+        assertTrue(ok.ok)
+        assertTrue(audit.lines.any { it.startsWith("PIN\tKorrekt – ") })
+    }
+
+    @Test fun pinLockoutLiftedByClearTimeoutUnlockAndMaster() {
+        val clock = FakeClock(LocalDateTime.of(2026, 11, 2, 15, 0))
+        // clearTimeout
+        run {
+            val st = RuntimeState(); val en = pinEnforcer(clock, st, MemAudit())
+            en.checkPin("0000")
+            en.clearPenalty("Eltern")
+            assertFalse(en.pinLockedOut()); assertFalse(en.decide().locked)
+            assertTrue(en.checkPin("2468").ok)
+        }
+        // unlock (Fern-Entsperren)
+        run {
+            val st = RuntimeState(); val en = pinEnforcer(clock, st, MemAudit())
+            en.checkPin("0000")
+            en.remoteUnlock(30, "Fern-Entsperrung (Admin)")
+            assertFalse(en.pinLockedOut()); assertFalse(en.decide().locked)
+            assertEquals(0L, en.penaltySeconds())
+        }
+        // Master-PIN hebt alles auf (auch am Sperrbildschirm)
+        run {
+            val st = RuntimeState(); val audit = MemAudit(); val en = pinEnforcer(clock, st, audit)
+            en.submitPin("0000")
+            val m = en.submitPin("MASTER-TEST")
+            assertTrue(m.ok); assertTrue(m.master)
+            assertFalse(en.pinLockedOut()); assertFalse(en.decide().locked)
+            assertTrue(audit.lines.any { it.startsWith("PIN\tMASTER-PIN akzeptiert") })
+        }
+    }
+
+    @Test fun pinLockoutStaysLockedDuringScheduleWindow() {
+        val clock = FakeClock(monday2130)
+        val st = RuntimeState(); val en = pinEnforcer(clock, st, MemAudit(), windows = listOf(night))
+        en.submitPin("0000")
+        assertTrue(en.decide().locked)
+        assertTrue(en.pinLockedOut())
+        en.tickPenalty(7200, screenOn = true)            // Zeitplan sperrt ohnehin → Auszeit tickt nicht (wie bisher)
+        assertEquals(7200L, en.penaltySeconds())
+        assertTrue(en.pinLockedOut())
+        assertFalse("richtige PIN hilft auch nachts nicht", en.submitPin("2468").ok)
+        assertTrue(en.decide().locked)
+    }
+
+    @Test fun pinPenaltyZeroKeepsOldBehavior() {
+        val clock = FakeClock(LocalDateTime.of(2026, 11, 2, 15, 0))
+        val st = RuntimeState(); val en = pinEnforcer(clock, st, MemAudit(), penalty = 0)
+        val r = en.submitPin("0000")
+        assertFalse(r.ok); assertFalse(r.lockout)
+        assertFalse(en.pinLockedOut()); assertFalse(en.decide().locked)
+        assertTrue(en.submitPin("2468").ok)
     }
 
     @Test fun usageCountsTowardBudget() {

@@ -46,6 +46,12 @@ public sealed class LockConfig
 
     public int PinIterations { get; set; } = 210_000;
 
+    /// <summary>
+    /// PIN-Sperre (ab 0.34.0): Minuten Sperre nach EINER falschen Eltern-PIN; früher frei nur über die Eltern-App
+    /// (oder Master-PIN). 0 = aus. Fehlt das Feld (ältere Server-Config), gilt der Standard 120.
+    /// </summary>
+    public int PinPenaltyMinutes { get; set; } = Schedule.PinLockoutPolicy.DefaultPenaltyMinutes;
+
     /// <summary>Server-Endpunkt der Brücke (HTTPS).</summary>
     public string ServerBaseUrl { get; set; } = "";
 

@@ -212,6 +212,21 @@ def save_draft(device_id: str, draft: dict) -> int:
     return new_version
 
 
+# PIN-Sperre (Daniel 14.12.2026): EINE falsche Eltern-PIN sperrt sofort so viele Minuten; früher frei nur über die
+# Eltern-App. 0 = aus. Fehlt der Wert im Entwurf, gilt der Standard. Ältere Clients ignorieren das Feld.
+DEFAULT_PIN_PENALTY_MINUTES = 120
+MAX_PIN_PENALTY_MINUTES = 24 * 60
+
+
+def pin_penalty_minutes(draft: dict) -> int:
+    raw = draft.get("pinPenaltyMinutes", DEFAULT_PIN_PENALTY_MINUTES)
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_PIN_PENALTY_MINUTES
+    return max(0, min(MAX_PIN_PENALTY_MINUTES, v))
+
+
 def build_full_config(device_id: str) -> dict | None:
     """Setzt LockConfig zusammen (Feldnamen = FrohLock.Core.Models.LockConfig, camelCase)."""
     stored = get_stored(device_id)
@@ -237,6 +252,7 @@ def build_full_config(device_id: str) -> dict | None:
         "pinHash": draft.get("pinHash", ""),
         "pinSalt": draft.get("pinSalt", ""),
         "pinIterations": draft.get("pinIterations", 210_000),
+        "pinPenaltyMinutes": pin_penalty_minutes(draft),
         "serverBaseUrl": settings.public_base_url,
         "tlsSpkiPins": settings.tls_pins,
         "serverPollSeconds": 30,
@@ -276,7 +292,7 @@ def current_version(device_id: str) -> int:
 # Was beim Übernehmen von einem anderen Gerät mitkommt (Zeitplan, Limits, PIN, Entsperrdauer).
 _COPY_KEYS = ("windows", "dailyBudgetMinutes", "dailyBudgetByWeekday", "unlockGraceMinutes",
               "pinHash", "pinSalt", "pinIterations", "maxTrustedTimeStalenessMinutes", "alwaysAllowedApps",
-              "appExceptions", "programExceptions")
+              "appExceptions", "programExceptions", "pinPenaltyMinutes")
 
 
 def copy_settings(source_id: str, target_id: str) -> str | None:

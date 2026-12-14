@@ -168,6 +168,7 @@ public partial class App : Application
                 if (_serviceSilentSeconds >= ServiceSilentLockSeconds && now >= _offlineMasterUntilUtc && ServiceInstalled())
                 {
                     _lock?.SetOffline(true);
+                    _lock?.SetPinLockout(false, 0);   // Dienst schweigt: PIN-Feld offen lassen (lokal gilt nur die Master-PIN)
                     ShowLock(ServiceSilentReason);
                     return;
                 }
@@ -193,6 +194,7 @@ public partial class App : Application
             if (locked)
             {
                 _lock?.SetForgot(status?.ForgotUrl);
+                if (status is not null) _lock?.SetPinLockout(status.PinLockout, status.PinPenaltyMinutes);
                 ShowLock(status?.Reason ?? "");
                 if (status is not null)
                 {
@@ -202,6 +204,7 @@ public partial class App : Application
             }
             else
             {
+                _lock?.SetPinLockout(false, 0);
                 HideLock();
                 MaybeShowReminder(status?.MinutesUntilLock ?? -1);
             }

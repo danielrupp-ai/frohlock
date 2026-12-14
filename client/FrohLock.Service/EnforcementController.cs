@@ -244,7 +244,8 @@ public sealed class EnforcementController
         {
             var d = DecideBase();
             if (_config is null || string.IsNullOrEmpty(_config.PinHash) || IsMasterUnlockActive()) return d;
-            return PenaltyPolicy.Apply(d, _state.PenaltySecondsRemaining);
+            var withPenalty = PenaltyPolicy.Apply(d, _state.PenaltySecondsRemaining);
+            return PinLockoutPolicy.Apply(withPenalty, _state.PinLockout, _state.PenaltySecondsRemaining);
         }
     }
 
@@ -343,12 +344,14 @@ public sealed class EnforcementController
     {
         lock (_gate)
         {
-            if (_state.PenaltySecondsRemaining <= 0 && _state.PenaltyCount == 0) return;
+            if (_state.PenaltySecondsRemaining <= 0 && _state.PenaltyCount == 0 && !_state.PinLockout) return;
+            bool wasPinLockout = _state.PinLockout;
             _state.PenaltySecondsRemaining = 0;
             _state.PenaltyCount = 0;
             _state.PenaltyTotalMinutes = 0;
+            _state.PinLockout = false;
             _state.Save();
-            _audit.Write("AUSZEIT", $"Aufgehoben ({reason})");
+            _audit.Write("AUSZEIT", $"Aufgehoben ({reason})" + (wasPinLockout ? " – PIN-Sperre beendet" : ""));
         }
     }
 
@@ -357,16 +360,26 @@ public sealed class EnforcementController
     {
         lock (_gate)
         {
+            if (PinLockoutPolicy.ShouldEnd(_state.PinLockout, _state.PenaltySecondsRemaining))
+            {
+                // Aufräumen (z. B. Auszeit anders beendet): ohne offene Auszeit keine PIN-Sperre.
+                _state.PinLockout = false;
+                _state.Save();
+                _audit.Write("PIN", "PIN-Sperre beendet – Eltern-PIN gilt wieder");
+            }
             if (_state.PenaltySecondsRemaining <= 0) return;
             if (_config is null || string.IsNullOrEmpty(_config.PinHash)) return;
             if (!PenaltyPolicy.ShouldTick(!DecideBase().IsLocked, userSessionActive, agentAlive, screenOn)) return;
             _state.PenaltySecondsRemaining = Math.Max(0, _state.PenaltySecondsRemaining - seconds);
             if (_state.PenaltySecondsRemaining == 0)
             {
+                bool wasPinLockout = _state.PinLockout;
                 _state.PenaltyCount = 0;
                 _state.PenaltyTotalMinutes = 0;
+                _state.PinLockout = false;
                 _state.Save();
-                _audit.Write("AUSZEIT", "Abgelaufen – Laptop wieder frei");
+                _audit.Write("AUSZEIT", "Abgelaufen – Laptop wieder frei" + (wasPinLockout ? " (PIN-Sperre beendet, Eltern-PIN gilt wieder)" : ""));
+                if (wasPinLockout) RequestStatusPush();
             }
         }
     }
@@ -374,6 +387,19 @@ public sealed class EnforcementController
     public long PenaltySecondsRemaining { get { lock (_gate) return _state.PenaltySecondsRemaining; } }
     public int PenaltyCount { get { lock (_gate) return _state.PenaltyCount; } }
     public int PenaltyTotalMinutes { get { lock (_gate) return _state.PenaltyTotalMinutes; } }
+    /// <summary>PIN-Sperre nach falscher Eltern-PIN gerade wirksam?</summary>
+    public bool PinLockoutActive { get { lock (_gate) return PinLockoutPolicy.IsActive(_state.PinLockout, _state.PenaltySecondsRemaining); } }
+    /// <summary>Eingestellte Minuten der PIN-Sperre (0 = aus).</summary>
+    public int PinPenaltyMinutes { get { lock (_gate) return _config is null ? 0 : PinLockoutPolicy.EffectiveMinutes(_config.PinPenaltyMinutes); } }
+
+    // ---------- Sofort-Meldung an den Server ----------
+    private int _statusPushRequested;
+
+    /// <summary>Netz-Schleife soll den Status (Heartbeat) sofort schicken, nicht erst beim nächsten Poll.</summary>
+    public void RequestStatusPush() => Interlocked.Exchange(ref _statusPushRequested, 1);
+
+    /// <summary>Liest und löscht die Anforderung (Netz-Schleife).</summary>
+    public bool TakeStatusPushRequest() => Interlocked.Exchange(ref _statusPushRequested, 0) == 1;
 
     /// <summary>Zählt genutzte Zeit (nur aufrufen, wenn Gerät nutzbar + Kind angemeldet).</summary>
     public void AccrueUsage(int seconds)
@@ -556,60 +582,128 @@ public sealed class EnforcementController
         lock (_gate) return _state.ExemptMinutesToday(_clock.UtcNow.ToLocalTime());
     }
 
-    /// <summary>PIN-Versuch. Bei Erfolg temporäre Entsperrung. Gibt (ok, verbleibendeVersuche).</summary>
+    /// <summary>PIN-Versuch am Sperrbildschirm. Bei Erfolg temporäre Entsperrung. Gibt (ok, verbleibendeVersuche).</summary>
     public (bool ok, int remaining) SubmitPin(string pin)
     {
+        var (ok, remaining, _) = SubmitPinDetailed(pin);
+        return (ok, remaining);
+    }
+
+    /// <summary>
+    /// PIN-Versuch am Sperrbildschirm mit Ergebnis. Jeder Versuch kommt ins Geräte-Protokoll (Kategorie PIN,
+    /// nie die Ziffern). Ab 0.34.0: EINE falsche Eltern-PIN sperrt sofort (PinPenaltyMinutes, Standard 2 h) –
+    /// danach nimmt der Laptop auch die richtige Eltern-PIN nicht an, nur Eltern-App oder Master-PIN geben frei.
+    /// </summary>
+    public (bool ok, int remaining, PinAttemptResult result) SubmitPinDetailed(string pin)
+    {
+        bool isMaster = Branding.IsMasterPin(pin, PinHasher.Verify);
         lock (_gate)
         {
-            // Master-/Notfall-PIN: entsperrt IMMER (auch ohne Config, auch bei Lockout/Fail-Secure).
-            if (Branding.IsMasterPin(pin, PinHasher.Verify))
+            var result = ClassifyNoLock(pin, isMaster);
+            switch (result)
             {
-                var masterUntil = _clock.UtcNow.AddHours(8);
-                _state.MasterUnlockUntilUnix = new DateTimeOffset(masterUntil).ToUnixTimeSeconds();
-                _state.UnlockUntilUnix = _state.MasterUnlockUntilUnix;
-                _state.ForcedLock = false;
-                _state.ForcedLockByParents = false;
-                _state.ForcedLockDay = "";
-                _state.PinFailuresToday = 0;
-                _state.PenaltySecondsRemaining = 0;
-                _state.PenaltyCount = 0;
-                _state.PenaltyTotalMinutes = 0;
-                _state.Save();
-                _audit.Write("PIN", "MASTER-PIN akzeptiert – 8 h entsperrt");
-                return (true, MaxPinFailuresBeforeLockout);
+                case PinAttemptResult.Master:
+                {
+                    // Master-/Notfall-PIN: entsperrt IMMER (auch ohne Config, auch bei Lockout/Fail-Secure/PIN-Sperre).
+                    var masterUntil = _clock.UtcNow.AddHours(8);
+                    _state.MasterUnlockUntilUnix = new DateTimeOffset(masterUntil).ToUnixTimeSeconds();
+                    _state.UnlockUntilUnix = _state.MasterUnlockUntilUnix;
+                    _state.ForcedLock = false;
+                    _state.ForcedLockByParents = false;
+                    _state.ForcedLockDay = "";
+                    _state.PinFailuresToday = 0;
+                    _state.PenaltySecondsRemaining = 0;
+                    _state.PenaltyCount = 0;
+                    _state.PenaltyTotalMinutes = 0;
+                    _state.PinLockout = false;
+                    _state.Save();
+                    _audit.Write("PIN", PinLockoutPolicy.AuditText(result, PinLockoutPolicy.PlaceLockScreen, detail: "8 h entsperrt"));
+                    RequestStatusPush();
+                    return (true, MaxPinFailuresBeforeLockout, result);
+                }
+                case PinAttemptResult.NotConfigured:
+                    if (_config is not null) _audit.Write("PIN", PinLockoutPolicy.AuditText(result, PinLockoutPolicy.PlaceLockScreen));
+                    return (false, 0, result);
+                case PinAttemptResult.RejectedLockout:
+                case PinAttemptResult.RejectedDailyLimit:
+                    _audit.Write("PIN", PinLockoutPolicy.AuditText(result, PinLockoutPolicy.PlaceLockScreen));
+                    return (false, 0, result);
+                case PinAttemptResult.Correct:
+                {
+                    var until = _clock.UtcNow.AddMinutes(Math.Max(1, _config!.UnlockGraceMinutes));
+                    _state.UnlockUntilUnix = new DateTimeOffset(until).ToUnixTimeSeconds();
+                    if (_state.ForcedLock) _audit.Write("LOCK", "Sofortsperre durch Eltern-PIN aufgehoben");
+                    _state.ForcedLock = false;
+                    _state.ForcedLockByParents = false;
+                    _state.ForcedLockDay = "";
+                    if (_state.PenaltySecondsRemaining > 0) _audit.Write("AUSZEIT", "Durch Eltern-PIN aufgehoben");
+                    _state.PenaltySecondsRemaining = 0;
+                    _state.PenaltyCount = 0;
+                    _state.PenaltyTotalMinutes = 0;
+                    _state.PinLockout = false;   // (nur Rest – eine wirksame PIN-Sperre lässt die Eltern-PIN gar nicht durch)
+                    _state.Save();
+                    _audit.Write("PIN", PinLockoutPolicy.AuditText(result, PinLockoutPolicy.PlaceLockScreen, detail: $"entsperrt bis {until:o}"));
+                    return (true, MaxPinFailuresBeforeLockout - _state.PinFailuresToday, result);
+                }
+                default:
+                    RegisterWrongPinNoLock(PinLockoutPolicy.PlaceLockScreen);
+                    return (false, Math.Max(0, MaxPinFailuresBeforeLockout - _state.PinFailuresToday), result);
             }
-
-            if (_config is null) return (false, 0);
-
-            if (_state.PinFailuresToday >= MaxPinFailuresBeforeLockout)
-            {
-                _audit.Write("PIN", "Abgelehnt: Tages-Fehlversuchslimit erreicht");
-                return (false, 0);
-            }
-
-            bool ok = PinHasher.Verify(pin, _config.PinHash, _config.PinSalt, _config.PinIterations);
-            if (ok)
-            {
-                var until = _clock.UtcNow.AddMinutes(Math.Max(1, _config.UnlockGraceMinutes));
-                _state.UnlockUntilUnix = new DateTimeOffset(until).ToUnixTimeSeconds();
-                if (_state.ForcedLock) _audit.Write("LOCK", "Sofortsperre durch Eltern-PIN aufgehoben");
-                _state.ForcedLock = false;
-                _state.ForcedLockByParents = false;
-                _state.ForcedLockDay = "";
-                if (_state.PenaltySecondsRemaining > 0) _audit.Write("AUSZEIT", "Durch Eltern-PIN aufgehoben");
-                _state.PenaltySecondsRemaining = 0;
-                _state.PenaltyCount = 0;
-                _state.PenaltyTotalMinutes = 0;
-                _state.Save();
-                _audit.Write("PIN", $"Korrekt – entsperrt bis {until:o}");
-                return (true, MaxPinFailuresBeforeLockout - _state.PinFailuresToday);
-            }
-
-            _state.RegisterPinFailure(_clock.UtcNow);
-            _state.Save();
-            _audit.Write("PIN", $"Falsch (#{_state.PinFailuresToday})");
-            return (false, Math.Max(0, MaxPinFailuresBeforeLockout - _state.PinFailuresToday));
         }
+    }
+
+    /// <summary>
+    /// PIN-Abfrage der Einrichtung bzw. Deinstallation (Setup fragt per IPC). Prüft wie am Sperrbildschirm, entsperrt
+    /// aber nichts: richtig = Einrichtung/Deinstallation erlaubt. Falsch löst die PIN-Sperre aus, während der PIN-Sperre
+    /// gilt nur die Master-PIN. Master hebt hier nichts auf (der Sperrbildschirm bleibt, wie er ist).
+    /// </summary>
+    public (bool ok, PinAttemptResult result) VerifyPinForGate(string pin, string? place)
+    {
+        var where = PinLockoutPolicy.CleanPlace(place);
+        if (where == PinLockoutPolicy.PlaceLockScreen) where = PinLockoutPolicy.PlaceSetup;
+        bool isMaster = Branding.IsMasterPin(pin, PinHasher.Verify);
+        lock (_gate)
+        {
+            var result = ClassifyNoLock(pin, isMaster);
+            if (result == PinAttemptResult.Wrong)
+            {
+                RegisterWrongPinNoLock(where);
+                return (false, result);
+            }
+            _audit.Write("PIN", PinLockoutPolicy.AuditText(result, where));
+            return (result is PinAttemptResult.Master or PinAttemptResult.Correct, result);
+        }
+    }
+
+    private PinAttemptResult ClassifyNoLock(string pin, bool isMaster)
+    {
+        var cfg = _config;
+        bool configured = cfg is not null && !string.IsNullOrEmpty(cfg.PinHash);
+        if (cfg is not null && !string.IsNullOrEmpty(_state.PinFailureDay)
+            && _state.PinFailureDay != _clock.UtcNow.ToString("yyyy-MM-dd"))
+            _state.PinFailuresToday = 0;   // neuer Tag: Fehlversuche zählen neu (wie RegisterPinFailure)
+        return PinLockoutPolicy.Classify(isMaster, configured,
+            PinLockoutPolicy.IsActive(_state.PinLockout, _state.PenaltySecondsRemaining),
+            _state.PinFailuresToday, MaxPinFailuresBeforeLockout,
+            () => PinHasher.Verify(pin, cfg!.PinHash, cfg.PinSalt, cfg.PinIterations));
+    }
+
+    /// <summary>Falsche PIN: zählen, protokollieren und – wenn eingeschaltet – sofort PIN-Sperre + Auszeit.</summary>
+    private void RegisterWrongPinNoLock(string place)
+    {
+        _state.RegisterPinFailure(_clock.UtcNow);
+        int minutes = _config is null ? 0 : PinLockoutPolicy.EffectiveMinutes(_config.PinPenaltyMinutes);
+        _audit.Write("PIN", PinLockoutPolicy.AuditText(PinAttemptResult.Wrong, place, _state.PinFailuresToday, minutes));
+        if (minutes > 0)
+        {
+            _state.PinLockout = true;
+            AddPenalty(minutes, "falsche PIN");   // speichert den Zustand
+        }
+        else
+        {
+            _state.Save();
+        }
+        RequestStatusPush();
     }
 
     public bool IsConfigured
@@ -774,8 +868,10 @@ public sealed class EnforcementController
             _state.PenaltySecondsRemaining = 0;   // Eltern entsperren -> Auszeit ist mit erledigt
             _state.PenaltyCount = 0;
             _state.PenaltyTotalMinutes = 0;
+            bool wasPinLockout = _state.PinLockout;
+            _state.PinLockout = false;            // Fern-Entsperren der Eltern beendet auch die PIN-Sperre
             _state.Save();
-            _audit.Write("UNLOCK", $"Fern-Entsperrung {minutes} min: {reason}");
+            _audit.Write("UNLOCK", $"Fern-Entsperrung {minutes} min: {reason}" + (wasPinLockout ? " – PIN-Sperre beendet" : ""));
         }
     }
 
@@ -806,6 +902,7 @@ public sealed class EnforcementController
                 PenaltySecondsRemaining = _state.PenaltySecondsRemaining,
                 PenaltyCount = _state.PenaltyCount,
                 PenaltyTotalMinutes = _state.PenaltyTotalMinutes,
+                PinLockout = PinLockoutPolicy.IsActive(_state.PinLockout, _state.PenaltySecondsRemaining),
                 ExemptMinutesToday = _state.ExemptMinutesToday(localNow),
                 ExemptPrograms = _state.ExemptProgramsToday(localNow),
                 AgentAliveAgeSeconds = _lastAgentAliveUtc == DateTime.MinValue

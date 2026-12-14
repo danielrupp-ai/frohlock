@@ -18,7 +18,8 @@ public enum IpcKind
     AgentCrashReport, // Agent -> Dienst: letzter Absturz des Overlays (Reason = Fehlertext), fürs Protokoll
     BypassReport,     // Agent -> Dienst: Sperrbildschirm deckte nicht alles ab (Reason = Befund), fürs Protokoll
     CheckProgram,     // Agent -> Dienst: ist Prozess ForegroundPid das geprüfte Ausnahme-Programm (und jetzt erlaubt)?
-    LaunchProgram     // Agent -> Dienst: geprüften Pfad des Ausnahme-Programms holen (nur in passender Sperre)
+    LaunchProgram,    // Agent -> Dienst: geprüften Pfad des Ausnahme-Programms holen (nur in passender Sperre)
+    VerifyPinGate     // Setup -> Dienst (ab 0.34.0): PIN für Einrichtung/Deinstallation prüfen + protokollieren (Place)
 }
 
 public sealed class IpcMessage
@@ -47,6 +48,14 @@ public sealed class IpcMessage
     public long PenaltySeconds { get; set; }
     public int PenaltyCount { get; set; }
     public int PenaltyTotalMinutes { get; set; }
+    /// <summary>Dienst -> Agent (ab 0.34.0): PIN-Sperre nach falscher PIN – PIN-Feld zu, nur Eltern-App gibt frei.</summary>
+    public bool PinLockout { get; set; }
+    /// <summary>Dienst -> Agent: Minuten der PIN-Sperre laut Einstellung (für den Text „2 Stunden Pause“).</summary>
+    public int PinPenaltyMinutes { get; set; }
+    /// <summary>Dienst -> Agent/Setup (PinResult): Ergebnis des PIN-Versuchs (PinAttemptResult als Text).</summary>
+    public string PinOutcome { get; set; } = "";
+    /// <summary>Setup -> Dienst (VerifyPinGate): Ort des Versuchs („Einrichtung“ / „Deinstallation“).</summary>
+    public string Place { get; set; } = "";
 
     // Agent -> Dienst (mit AgentAlive): Bildschirmzustand der Sitzung. Nur bei Bildschirm AN,
     // Deckel offen (oder externem Bildschirm) und entsperrter Windows-Sitzung zählt Bildschirmzeit.

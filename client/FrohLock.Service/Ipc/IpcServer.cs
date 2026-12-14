@@ -137,13 +137,29 @@ public sealed class IpcServer : BackgroundService
                     UsageSegments = _controller.TodayUsageSegments(),
                     PenaltySeconds = _controller.PenaltySecondsRemaining,
                     PenaltyCount = _controller.PenaltyCount,
-                    PenaltyTotalMinutes = _controller.PenaltyTotalMinutes
+                    PenaltyTotalMinutes = _controller.PenaltyTotalMinutes,
+                    PinLockout = _controller.PinLockoutActive,
+                    PinPenaltyMinutes = _controller.PinPenaltyMinutes
                 };
             }
             case IpcKind.SubmitPin:
             {
-                var (ok, remaining) = _controller.SubmitPin(msg.Pin ?? "");
-                return new IpcMessage { Kind = IpcKind.PinResult, Success = ok, PinFailuresRemaining = remaining };
+                var (ok, remaining, result) = _controller.SubmitPinDetailed(msg.Pin ?? "");
+                return new IpcMessage
+                {
+                    Kind = IpcKind.PinResult, Success = ok, PinFailuresRemaining = remaining, PinOutcome = result.ToString(),
+                    PinLockout = _controller.PinLockoutActive, PinPenaltyMinutes = _controller.PinPenaltyMinutes
+                };
+            }
+            case IpcKind.VerifyPinGate:
+            {
+                // Einrichtung/Deinstallation (FrohLockSetup): gleiche Prüfung + Protokoll + PIN-Sperre, entsperrt aber nichts.
+                var (ok, result) = _controller.VerifyPinForGate(msg.Pin ?? "", msg.Place);
+                return new IpcMessage
+                {
+                    Kind = IpcKind.PinResult, Success = ok, PinOutcome = result.ToString(),
+                    PinLockout = _controller.PinLockoutActive, PinPenaltyMinutes = _controller.PinPenaltyMinutes
+                };
             }
             case IpcKind.AgentAlive:
                 _controller.SetScreenState(msg.DisplayOn, msg.LidOpen, msg.ExternalDisplay, msg.SessionLocked,
